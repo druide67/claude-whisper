@@ -190,6 +190,7 @@ func CheckInbox(args []string) int {
 
 	var context strings.Builder
 	var consumed []string
+	var rendered []string  // every id put on stdout, consumed or not
 	var escalated []string // sentinel keys to clear once the banner is out
 	count, pending := 0, 0
 
@@ -229,6 +230,7 @@ func CheckInbox(args []string) int {
 			}
 		}
 		context.WriteString(body)
+		rendered = append(rendered, it.m.ID)
 		count++
 	}
 
@@ -239,10 +241,18 @@ func CheckInbox(args []string) int {
 	}
 
 	if count > 0 || len(consumed) > 0 {
-		journal(p, map[string]any{
+		entry := map[string]any{
 			"ev": ev.Name, "sid": rc.sid, "title": rc.title, "peer": peer,
 			"consume": consume, "rendered": count, "consumed": consumed,
-		})
+		}
+		// A non-consuming pass (SessionStart & co) used to journal only a
+		// count, so the audit trail could not say WHICH messages it had put
+		// on screen — the 26/07 delivery survey had to approximate them by
+		// age. Name them whenever they aren't already named by `consumed`.
+		if len(rendered) != len(consumed) {
+			entry["rendered_ids"] = rendered
+		}
+		journal(p, entry)
 	}
 	if count == 0 {
 		return 0

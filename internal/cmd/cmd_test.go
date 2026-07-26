@@ -649,6 +649,30 @@ func TestOnlyUserPromptSubmitConsumes(t *testing.T) {
 	if err != nil || !strings.Contains(string(b), `"sid":"sess1234"`) || !strings.Contains(string(b), "msg-") {
 		t.Errorf("delivery.log must record who consumed what: %v %s", err, b)
 	}
+	// A non-consuming pass must NAME what it showed, not just count it: the
+	// 26/07 delivery survey could not tell which messages a SessionStart had
+	// put on screen and had to approximate them by age.
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var e struct {
+			Consume     bool     `json:"consume"`
+			Rendered    int      `json:"rendered"`
+			Consumed    []string `json:"consumed"`
+			RenderedIDs []string `json:"rendered_ids"`
+		}
+		if json.Unmarshal([]byte(line), &e) != nil {
+			t.Fatalf("delivery.log line is not JSON: %s", line)
+		}
+		if e.Consume {
+			// consumed[] already names them — no redundant field
+			if e.RenderedIDs != nil {
+				t.Errorf("consuming run must not duplicate ids: %s", line)
+			}
+			continue
+		}
+		if len(e.RenderedIDs) != e.Rendered {
+			t.Errorf("non-consuming run must name its %d rendered message(s): %s", e.Rendered, line)
+		}
+	}
 }
 
 // --- priority flag ------------------------------------------------------------
