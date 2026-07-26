@@ -67,6 +67,7 @@ Repeat for each project with a unique peer-id (e.g. `backend`, `mobile`, `api`).
 | `whisper clean [days]` | Remove archived messages older than N days (default: 7) |
 | `whisper doctor` | Diagnose the whole bus: orphan inboxes, stale peers, unresolved warnings |
 | `whisper rehome <wrong> <right>` | Move messages sent to a misspelled peer-id |
+| `whisper wake [on\|off\|status]` | Autonomous wake-up: arm it, turn it off, see which sessions are watching |
 
 Messages are received automatically — the hook injects them into Claude's context at the next prompt. Empty inbox = silent, zero tokens.
 
@@ -107,6 +108,7 @@ Thread tags appear in brackets:
 1. **Send** — `whisper send` writes a JSON file to `~/.claude-whisper/inbox/<peer>/`
 2. **Receive** — a `UserPromptSubmit` hook (`whisper check-inbox`) checks the inbox at every prompt
 3. **Empty inbox** — the hook exits silently in milliseconds — zero tokens, zero overhead
+4. **Nobody typing?** — a `Stop` hook watches the inbox between turns and wakes the conversation when mail arrives ([autonomous wake-up](#autonomous-wake-up--dont-wait-for-the-next-prompt))
 
 ```
 💻 Instance A                        💻 Instance B
@@ -139,6 +141,29 @@ whisper send -s '*' website "FYI everyone: deploy at 5pm"
 Only the session titled `SEO` sees the first message — the others aren't even shown it. `-s '*'` goes to every live session (archived once all have seen it). Without `-s`, nothing changes: first session to prompt takes the message.
 
 Delivery is exactly-once (atomic claim before rendering), and nothing is ever lost: a message targeting a title nobody carries waits, shows up in `whisper doctor`, and after 8 hours (`WHISPER_ROUTE_TIMEOUT`) is loudly handed to the next session as metadata. `whisper list --sessions` shows which sessions are addressable — a session that was never renamed is anonymous and can't be targeted.
+
+### Autonomous wake-up — don't wait for the next prompt
+
+By default a message is delivered at the recipient's next prompt. If nobody is typing, it waits: measured on a real bus, half the messages waited over 30 minutes and one in ten over 13 hours.
+
+`whisper init` also installs a `Stop` hook (`whisper wake-wait`) that closes that gap. At the end of each turn it watches the inbox in the background; when mail lands, it exits with code **2**, and the platform starts a new turn — which delivers the message through the usual inbox hook. End to end: seconds instead of hours, with nobody at the keyboard.
+
+This is Claude Code's own documented `async` + `asyncRewake` hook contract — **not** keystroke simulation, not a fake prompt, not a daemon. Nothing is typed anywhere, and no process survives the conversation it belongs to.
+
+What it deliberately refuses to do:
+
+- **It never delivers anything itself.** It says "there is mail" and stops; the woken turn does the delivery. One message, one delivery.
+- **It never guesses which conversation you meant.** If a message is addressed to the *project* rather than to one conversation, and several conversations of that project are running, no wake-up happens at all — the message waits for a human. Automating that coin toss is how a message reaches the wrong conversation, which has already caused contradictory orders on a production system. Address one conversation (`-s "title"`) and the wake-up is immediate.
+- **It never speaks with your authority.** The wake-up banner carries no message content and states explicitly that nobody typed a prompt and that a peer — not you — is talking.
+
+```bash
+whisper wake status   # armed? which sessions are watching, since when
+whisper wake off      # kill switch: stops every watcher now
+whisper wake on
+whisper init my-app --no-wake   # or never install it in the first place
+```
+
+The kill switch is a plain file, so it works even if the binary is the thing misbehaving: `touch ~/.claude-whisper/state/wake-off`. And because a wake mechanism that silently stops working looks exactly like a quiet bus, `whisper doctor` correlates the wake-ups requested with the deliveries that followed and raises a sentinel when the ratio hits zero.
 
 ### Cross-machine peers (SSH transport)
 
@@ -181,7 +206,7 @@ The remote side polls with three whitelisted verbs (`fetch` / `deposit` / `confi
 ## Limitations
 
 - **Cowork**: can send messages but cannot receive automatically (sandbox limitation).
-- **Not real-time**: messages are delivered at the recipient's next prompt, not instantly.
+- **Not a chat**: delivery happens at a turn boundary — the recipient's next prompt, or the end of its current turn when autonomous wake is armed (see above). Never in the middle of a turn.
 
 ## Contributing
 

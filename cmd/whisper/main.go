@@ -37,6 +37,7 @@ func run(argv0 string, args []string) int {
 		"init":         cmd.Init,
 		"rehome":       cmd.Rehome,
 		"check-inbox":  cmd.CheckInbox,
+		"wake":         cmd.Wake,
 		"wake-wait":    cmd.WakeWait,
 		"spool-server": cmd.SpoolServer,
 		"doctor":       cmd.Doctor,
@@ -64,14 +65,16 @@ Commands:
   broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] <message>
   list [--sessions]
   clean [days]
-  init <peer-id> [project-dir] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
+  init <peer-id> [project-dir] [--no-wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
   rehome <wrong-peer> <correct-peer> [--yes]
   doctor [--fix] [--yes] [--list-orphans]
+  wake [on|off|status]   (autonomous wake: arm, kill switch, who is watching)
   check-inbox            (UserPromptSubmit hook; reads event JSON on stdin)
-  wake-wait <peer-id>    (Stop hook, async+asyncRewake; blocks until mail
+  wake-wait [peer-id]    (Stop hook, async+asyncRewake; blocks until mail
                           arrives, then exits 2 so the platform wakes the
                           model. Never consumes — delivery stays with
-                          check-inbox on the woken turn.)
+                          check-inbox on the woken turn. The peer comes from
+                          ./.whisper-peer unless given.)
   spool-server <peer-id> (SSH forced-command target)
 `)
 }

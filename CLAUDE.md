@@ -25,13 +25,14 @@ go test ./internal/cmd -run TestSend -v          # one test
 go build -o ~/.local/bin/whisper ./cmd/whisper   # install locally
 
 # CLI usage (one binary, git-style subcommands)
-whisper init <peer-id> [project-dir]
+whisper init <peer-id> [project-dir] [--no-wake]
 whisper send [-t thread] [-f from] [-r reply-to] [-s session|'*'] [-p normal|urgent] [-F] <peer> "message"
 whisper broadcast [-t thread] [-f from] [-p normal|urgent] "message"
 whisper list [--sessions]
 whisper clean [days]
 whisper doctor [--fix] [--yes] [--list-orphans]
 whisper rehome <wrong-peer> <correct-peer> [--yes]
+whisper wake [on|off|status]      # autonomous wake: kill switch + who is watching
 ```
 
 ## Architecture
@@ -52,13 +53,14 @@ Instance A (sender)          Filesystem                    Instance B (receiver)
 
 The `UserPromptSubmit` hook is the event loop — runs at every prompt, 0 tokens when the inbox is empty.
 
-### One binary, three entry points
+### One binary, four entry points
 
 `cmd/whisper/main.go` dispatches to one function per subcommand:
-- **CLI**: `whisper send|broadcast|list|clean|init|rehome|doctor`
+- **CLI**: `whisper send|broadcast|list|clean|init|rehome|doctor|wake`
 - **Hook**: `whisper check-inbox` — reads the Claude Code event JSON on stdin, renders pending messages on stdout (plain text, exit 0), archives what it delivered. Consuming (archiving) is gated by an event ALLOWLIST of exactly ONE event — `UserPromptSubmit`. Every other event (`SessionStart`, `Stop`, resumes, unknown/future ones) renders without consuming, so a message is never archived toward a surface that can't display it. Measured consequence (26/07/2026): `SessionStart` accounted for 52 of 231 journal lines and 12 % of messages were rendered there before being consumed at the next prompt — a deliberate double render, re-delivery over loss.
   - **Why not `Stop`** (evaluated and rejected 26/07/2026, despite the appeal of delivering a message that arrives mid-turn at the END of that turn): plain stdout is added to the context for exactly three events — `SessionStart`, `UserPromptSubmit`, `UserPromptExpansion`. For every other event it goes to the debug log and nowhere else (documented, and verified in the shipped binary, which drops the `hook_success` attachment for any other `hookEvent`). The `Stop` channels that DO reach the model (`additionalContext`, or stderr with exit 2) both keep the turn going, i.e. they re-wake the model — that is `whisper wake-wait`'s job, and it never consumes on purpose. Since the woken turn fires `UserPromptSubmit` (measured), the gain is already there via the one event proven to inject; consuming in `check-inbox` too would race two `Stop` hooks over one file. On `Stop`, exit 2 means "don't stop", so every path here keeps exiting 0.
   - `SessionStart` could consume by that rule and stays render-only anyway: a submitted prompt proves someone is reading, a started session does not (`claude -p`, an editor restoring tabs).
+- **Wake hook**: `whisper wake-wait [peer-id]` — the `Stop` hook, `async: true, asyncRewake: true`. Blocks until mail lands, then exits **2**, which is what makes the platform start a new turn ("runs in the background and wakes Claude on exit code 2. The hook's stderr […] is shown to Claude as a system reminder"). See *Autonomous wake* below.
 - **SSH transport**: `whisper spool-server <peer-id>` — forced-command target for remote peers. Spool-only: verbs `fetch`/`deposit`/`confirm` from `$SSH_ORIGINAL_COMMAND` are whitelisted and never evaluated; the peer-id is the trust anchor frozen in `authorized_keys`; `deposit` forces `from == peer-id`, validates the recipient against `peers.json` (fail-closed if absent), bounds stdin, rejects anything `check-inbox` couldn't later parse, never overwrites, and caps the per-recipient backlog.
 
 ### Internal packages
@@ -84,6 +86,19 @@ Several Claude Code conversations can share one project/peer; a message can targ
 - **Escalation**: a targeted message unclaimed past `WHISPER_ROUTE_TIMEOUT` (default 8h) is handed to the next consuming session as *metadata only* (from/target/archive path — never the content) with an `unrouted` sentinel; an `unrouted-pending` sentinel appears as soon as no live session carries the target (title or id). Same for both addressing modes. `'*'` never escalates before the grace.
 - Title grammar (enforced at `send` AND `spool deposit` — the field arrives from the network): NFC-normalized, trimmed, ≤ 64 runes, no control characters, `*` reserved.
 - Renames re-identify: a message sent to your OLD title before you renamed still finds you (bounded by the rename observation instant — never by the registry, which is advisory only, e.g. for the send-time "nobody carries this title" warning and `whisper list --sessions`).
+
+### Autonomous wake (the `Stop` hook)
+
+Passive delivery waits for a human prompt: measured 26/07/2026, p50 33 min and p90 13.6 h. `whisper wake-wait` closes that gap by using the documented `asyncRewake` contract — a `Stop` hook that exits 2 starts a new turn — proven end-to-end the same day (3.1 s from file creation to the model speaking, no keystroke). Rules, all learned that day:
+
+- **The watcher never delivers.** It exits 2 and stops there; the woken turn fires `UserPromptSubmit` (measured), so `check-inbox` does the claiming/rendering/archiving exactly as usual. Delivering from both places is how one instruction gets executed twice.
+- **Its stderr is untrusted data, and carries no content.** The injected payload arrives with the `user` role, so it would otherwise borrow the human's authority; the banner says out loud that nobody typed a prompt and that this is a peer talking.
+- **It refuses ambiguous targets.** A message with no session field goes to whichever session prompts first — a lottery that mis-delivered 33 % of the verifiable deliveries. With ≥ 2 sessions of the peer *running*, no wake happens at all: a `wake-ambiguous-<peer>` sentinel is written and passive delivery decides. One running session cannot be mis-addressed, so it wakes normally. "Running" = a heartbeat inside `WHISPER_SESSION_GRACE` **and** a live pid in the native session registry (`<config>/sessions/<pid>.json`) — heartbeats alone would count a window closed 10 h ago and refuse every wake; when that registry does not even list our own session it is not covering this surface, and the count falls back to heartbeats (refusing too often loses a wake, counting too few mis-addresses one).
+- **One watcher per session, and each message announced once.** Every turn ends with a new `Stop`, so: a non-blocking flock on `state/wake/<sid>.lock` (a second watcher must EXIT, not queue), and a message already named in `state/wake.log` for this session is never announced again — otherwise a message the delivery path refuses to consume becomes an endless wake→turn→wake loop with a token bill and nobody watching.
+- **Bounded life**: dies with the Claude Code process owning its session (resolved through the same registry — *not* `os.Getppid()`, which is the intermediate shell), and at `WHISPER_WAKE_TTL` whatever happens. The `Stop` hook's own `timeout` is set just above the TTL so the watcher is the one that decides to stop and can clean up its record.
+- **Kill switch**: `state/wake-off`, tested first thing by every watcher, before any other state. `whisper wake off` writes it and signals live watchers; `touch`/`rm` on that path is the documented equivalent when the binary itself is suspect.
+- **Arrival detection**: kqueue on the inbox directory on darwin (a message arrives as a rename, reported as `NOTE_WRITE`), plain polling elsewhere — a hint either way, the caller always re-scans. The loop still comes round every `WHISPER_WAKE_POLL_MS` because the kill switch and a dead owner are not filesystem events.
+- **Requested vs effective**: `state/wake.log` (one line per wake-up requested) correlated with `state/delivery.log` (what `check-inbox` did) is the only way to tell a broken mechanism from a quiet bus — `doctor` reports the ratio and writes `wake-ineffective` when it is zero.
 
 ### Message format
 
@@ -114,6 +129,10 @@ The on-disk layout is a public interface — external tools (menu-bar apps, edit
 - `state/config.json` — `{autoGlobal, modePerPeer}` (delivery modes for UI integrations)
 - `state/recent-sends.json` — anti-duplicate ledger
 - `state/pair-ledger.json` — sliding-window ledger of the anti-loop pair circuit breaker
+- `state/wake-off` — kill switch of autonomous wake: exists = disarmed (content is informational only, never parsed)
+- `state/wake/<session-id>.json` — watcher record `{pid, sid, peer, started}`, plus its `<session-id>.lock`. A record is an INTENT, not a proof: a watcher killed by `wake off` or by the hook timeout never cleans up, so a reader must check both the pid and the lock (flock dies with its holder) — `whisper wake status` and `doctor` do
+- `state/wake.log` — append-only JSONL, one line per wake-up REQUESTED (`{ts, sid, peer, msg_id}`)
+- `state/delivery.log` — append-only JSONL, one line per `check-inbox` run that rendered or consumed something (`{ts, ev, sid, title, peer, consume, rendered, consumed[], rendered_ids[]}`). Correlating the two logs is what makes a dead wake path visible
 - `state/warnings/*.warn` — fail-loud sentinels. New kinds appear over time (`doctor` enumerates the directory rather than a list), and a given kind only emits the keys that apply: an `unrouted` for an id target carries `target_session_id`, one for a title target carries `target_session`. A reader must tolerate absent keys.
 - `.whisper-peer` — peer-id file in each project root (gitignored)
 
@@ -128,7 +147,8 @@ Plain text on stdout (exit code 0). This is the documented injection path for `U
 - Validation only via `internal/peerid` (peer-id: `^[a-zA-Z0-9][a-zA-Z0-9-]*$`)
 - Sentinels only via `internal/warn`; a resolved condition must clear its sentinel
 - Hook stays fast: no network calls, no subprocess spawning in `check-inbox`
-- Tunables are env vars with safe defaults (`WHISPER_DIR`, `WHISPER_DUP_WINDOW`, `WHISPER_INLINE_MAX`, `WHISPER_OUTPUT_MAX`, `WHISPER_HOP_MAX`, `WHISPER_HOP_HARD`, `WHISPER_SESSION_GRACE`, `WHISPER_ROUTE_TIMEOUT`, `WHISPER_PAIR_SOFT`, `WHISPER_PAIR_HARD`, `WHISPER_PAIR_WINDOW`, `WHISPER_MAX_CONTENT_BYTES`, `WHISPER_MAX_PAYLOAD_BYTES`, `WHISPER_SPOOL_MAX_PENDING`, `WHISPER_STALE_DAYS`); a non-numeric value clamps to the default and never disables a safety mechanism
+- Tunables are env vars with safe defaults (`WHISPER_DIR`, `WHISPER_DUP_WINDOW`, `WHISPER_INLINE_MAX`, `WHISPER_OUTPUT_MAX`, `WHISPER_HOP_MAX`, `WHISPER_HOP_HARD`, `WHISPER_SESSION_GRACE`, `WHISPER_ROUTE_TIMEOUT`, `WHISPER_PAIR_SOFT`, `WHISPER_PAIR_HARD`, `WHISPER_PAIR_WINDOW`, `WHISPER_MAX_CONTENT_BYTES`, `WHISPER_MAX_PAYLOAD_BYTES`, `WHISPER_SPOOL_MAX_PENDING`, `WHISPER_STALE_DAYS`, `WHISPER_WAKE_TTL`, `WHISPER_WAKE_POLL_MS`, `WHISPER_WAKE_LAG`); a non-numeric value clamps to the default and never disables a safety mechanism
+  - wake tunables: `WHISPER_WAKE_TTL` (3600 s — how long a watcher lives; `init` writes the `Stop` hook `timeout` just above it), `WHISPER_WAKE_POLL_MS` (500 ms — the safety tick: kill switch + owner liveness, and the poll interval on non-darwin), `WHISPER_WAKE_LAG` (60 s — the window in which `doctor` expects a delivery to follow a wake-up)
 
 ## Known technical constraints
 - **Plugin hooks unreliable (#12151)**: plugin hooks execute, but their stdout/`additionalContext` is not reliably injected into context → define hooks in `~/.claude/settings.json` (user scope). (#10225 — plugin hooks not executing at all — was fixed upstream.)

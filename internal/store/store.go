@@ -101,6 +101,35 @@ func Lock(target string) (release func(), err error) {
 	}, nil
 }
 
+// TryLock takes the same lock as Lock but NEVER waits: ok reports whether the
+// lock was free (and is now held, so release must be called). Two callers need
+// this and neither may block:
+//
+//   - a watcher deduplicating itself (`whisper wake-wait`): every end of turn
+//     arms one, so a second arrival must EXIT, not queue behind the first — with
+//     a blocking lock a 20-turn conversation stacks 20 processes, each waiting
+//     for its turn to start a full TTL of watching;
+//   - anything probing whether the process that wrote a state file is still
+//     alive: the kernel drops a flock when its holder dies, so a lock that can
+//     be taken proves the writer is gone.
+func TryLock(target string) (release func(), ok bool) {
+	if err := os.MkdirAll(filepath.Dir(target), DirPerm); err != nil {
+		return func() {}, false
+	}
+	f, err := os.OpenFile(target+".lock", os.O_CREATE|os.O_RDWR, FilePerm)
+	if err != nil {
+		return func() {}, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return func() {}, false
+	}
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, true
+}
+
 // AtomicWriteJSON marshals v compactly (stable key order) and atomically writes.
 func AtomicWriteJSON(path string, v any) error {
 	b, err := json.Marshal(v)

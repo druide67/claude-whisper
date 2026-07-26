@@ -17,15 +17,16 @@ var transportTypeRe = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // Init implements:
 //
-//	whisper init <peer-id> [project-dir]
+//	whisper init <peer-id> [project-dir] [--no-wake]
 //	whisper init <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
 //
-// Local mode registers a project peer (peers.json + inbox + .whisper-peer),
-// installs the UserPromptSubmit hook in ~/.claude/settings.json and links the
-// binary onto PATH. Transport mode registers a remote peer (pointer only, no
-// cwd, no hook) whose inbox is drained by `whisper spool-server` over SSH.
+// Local mode registers a project peer (peers.json + inbox + .whisper-peer) and
+// installs the two hooks in ~/.claude/settings.json: UserPromptSubmit (delivery)
+// and Stop (autonomous wake, unless --no-wake). Transport mode registers a
+// remote peer (pointer only, no cwd, no hook) whose inbox is drained by
+// `whisper spool-server` over SSH.
 func Init(args []string) int {
-	const usage = "Usage: whisper init <peer-id> [project-dir] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]"
+	const usage = "Usage: whisper init <peer-id> [project-dir] [--no-wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]"
 	if len(args) == 0 {
 		return errf(1, usage)
 	}
@@ -39,9 +40,12 @@ func Init(args []string) int {
 	}
 
 	var transportType, sshAlias, keyPath, projectDir string
+	noWake := false
 	rest := args[1:]
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
+		case "--no-wake":
+			noWake = true
 		case "--transport":
 			if i+1 >= len(rest) || isFlag(rest[i+1]) {
 				return errf(1, "Error: --transport needs a type")
@@ -105,19 +109,58 @@ func Init(args []string) int {
 	}
 
 	hookStatus := installHook(p)
+	wakeStatusLine := "not installed (--no-wake)"
+	if !noWake {
+		wakeStatusLine = installWakeHook(p)
+	}
 
 	fmt.Printf("📡 Whisper initialized: %s\n", peer)
 	fmt.Printf("   Project: %s\n", collapseHome(projectDir))
-	fmt.Printf("   Hook: %s\n", hookStatus)
+	fmt.Printf("   Delivery hook (UserPromptSubmit): %s\n", hookStatus)
+	fmt.Printf("   Wake hook (Stop): %s\n", wakeStatusLine)
+	if !noWake {
+		fmt.Println("   → Autonomous wake is armed: a message arriving between two prompts wakes")
+		fmt.Println("     this conversation instead of waiting for one. Disable: whisper wake off")
+	}
 	return 0
 }
 
 func isFlag(s string) bool { return len(s) > 0 && s[0] == '-' }
 
-// installHook upserts the UserPromptSubmit hook into ~/.claude/settings.json,
-// pointing at this binary's `check-inbox` subcommand. Skipped when WHISPER_DIR
-// is overridden (sandbox/tests) so we never touch the real settings there.
+// installHook upserts the UserPromptSubmit hook — the delivery path.
 func installHook(p store.Paths) string {
+	return upsertHook(p, "UserPromptSubmit", "check-inbox", nil)
+}
+
+// installWakeHook upserts the Stop hook — autonomous wake.
+//
+// The block's shape is the documented async contract, verified in production
+// 26/07/2026: `async` detaches the watcher so the turn can end, and `asyncRewake`
+// is what turns its exit code 2 into a new turn. Without BOTH, the hook is just
+// a process that blocks the end of a turn for nothing.
+//
+// No peer-id argument: settings.json is user scope, shared by every project, so
+// a frozen peer-id there would point every session of every project at one
+// inbox. wake-wait resolves its peer from ./.whisper-peer, like check-inbox.
+//
+// The platform timeout is set just above the watcher's own TTL so the watcher is
+// the one that decides to stop: a process killed at the timeout never runs its
+// cleanup, leaving a record behind that claims to be armed.
+func installWakeHook(p store.Paths) string {
+	return upsertHook(p, "Stop", "wake-wait", map[string]any{
+		"async":       true,
+		"asyncRewake": true,
+		"timeout":     envInt("WHISPER_WAKE_TTL", 3600) + 30,
+	})
+}
+
+// upsertHook installs one command hook (this binary + sub) under one event in
+// ~/.claude/settings.json — user scope, so it covers every surface: CLI,
+// VS Code, JetBrains, Desktop. extra carries the event-specific keys.
+//
+// Skipped when WHISPER_DIR is overridden (sandbox/tests) so we never touch the
+// real settings there.
+func upsertHook(p store.Paths, event, sub string, extra map[string]any) string {
 	home, _ := os.UserHomeDir()
 	if p.Root != filepath.Join(home, ".claude-whisper") {
 		return "skipped (custom WHISPER_DIR)"
@@ -126,7 +169,7 @@ func installHook(p store.Paths) string {
 	if err != nil {
 		return "skipped (cannot resolve binary path)"
 	}
-	cmdStr := bin + " check-inbox"
+	cmdStr := bin + " " + sub
 	settings := filepath.Join(home, ".claude", "settings.json")
 
 	root := map[string]any{}
@@ -144,24 +187,34 @@ func installHook(p store.Paths) string {
 	if hooks == nil {
 		hooks = map[string]any{}
 	}
-	ups, _ := hooks["UserPromptSubmit"].([]any)
+	entries, _ := hooks[event].([]any)
 
-	// already installed?
-	for _, entry := range ups {
+	// Idempotence is per SUBCOMMAND, not per command line: a binary reinstalled
+	// under another path (go install, then a manual build elsewhere) used to be
+	// appended as a SECOND hook, so both ran at every event — and the older path
+	// is usually the dead one. Say which command owns the event instead, and let
+	// the operator fix it knowingly.
+	for _, entry := range entries {
 		em, _ := entry.(map[string]any)
 		hs, _ := em["hooks"].([]any)
 		for _, h := range hs {
 			hm, _ := h.(map[string]any)
-			if hm["command"] == cmdStr {
+			c, _ := hm["command"].(string)
+			if c == cmdStr {
 				return "already configured"
+			}
+			if hookRuns(c, sub) {
+				return "already configured, from another binary: " + collapseHome(c) +
+					" (remove that " + event + " hook if it is stale)"
 			}
 		}
 	}
-	ups = append(ups, map[string]any{
-		"matcher": "",
-		"hooks":   []any{map[string]any{"type": "command", "command": cmdStr}},
-	})
-	hooks["UserPromptSubmit"] = ups
+	h := map[string]any{"type": "command", "command": cmdStr}
+	for k, v := range extra {
+		h[k] = v
+	}
+	entries = append(entries, map[string]any{"matcher": "", "hooks": []any{h}})
+	hooks[event] = entries
 	root["hooks"] = hooks
 
 	b, err := json.MarshalIndent(root, "", "  ")
@@ -180,4 +233,16 @@ func installHook(p store.Paths) string {
 		return "skipped (rename)"
 	}
 	return "installed"
+}
+
+// hookRuns reports whether a hook command line runs the whisper subcommand sub.
+// Word-exact: a substring match would take "check-inbox" inside an unrelated
+// path or argument for an installed hook.
+func hookRuns(command, sub string) bool {
+	for _, f := range strings.Fields(command) {
+		if f == sub {
+			return true
+		}
+	}
+	return false
 }

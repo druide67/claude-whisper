@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/druide67/claude-whisper/internal/msg"
+	"github.com/druide67/claude-whisper/internal/multi"
 	"github.com/druide67/claude-whisper/internal/store"
+	"github.com/druide67/claude-whisper/internal/warn"
 )
 
 type doctorRun struct {
@@ -193,6 +196,10 @@ func (d *doctorRun) audit() int {
 	fmt.Println("\n[6] hook registration in ~/.claude/settings.json")
 	d.checkHook()
 
+	// [7] autonomous wake: is the mechanism actually running, and does it work?
+	fmt.Println("\n[7] autonomous wake (Stop hook)")
+	d.checkWake(pf, peersExist)
+
 	// [8] sentinels
 	fmt.Println("\n[8] state/warnings/ sentinels (informational)")
 	if warns := d.warnFiles(); len(warns) == 0 {
@@ -326,20 +333,199 @@ func (d *doctorRun) checkPerm(path, want string, critIfMissing bool) {
 }
 
 func (d *doctorRun) checkHook() {
-	home, _ := os.UserHomeDir()
-	if d.p.Root != filepath.Join(home, ".claude-whisper") {
+	settings, cmdLine, state := hookState(d.p, "UserPromptSubmit", "check-inbox")
+	switch state {
+	case hookSkipped:
 		d.emitOK("skipped (custom WHISPER_DIR)")
+	case hookNoSettings:
+		d.emitWarn("%s not found", settings)
+	case hookPresent:
+		d.emitOK("delivery hook installed: %s", cmdLine)
+	default:
+		d.emitCrit("delivery hook (UserPromptSubmit → check-inbox) missing in %s", settings)
+		if d.confirm("install the UserPromptSubmit hook") {
+			d.applyHookInstall(installHook(d.p))
+		}
+	}
+}
+
+// applyHookInstall records the outcome of an attempted hook install. The status
+// is shown when it is not a success: the commonest failure is a settings.json we
+// refuse to rewrite because it does not parse, and silently doing nothing there
+// would look exactly like a fix that worked.
+func (d *doctorRun) applyHookInstall(status string) {
+	if status == "installed" {
+		d.fixedCount++
+		d.info("→ fixed")
 		return
 	}
-	settings := filepath.Join(home, ".claude", "settings.json")
+	d.info("→ NOT fixed: %s", status)
+}
+
+// checkWake audits autonomous wake. Its reason to exist is the correlation at
+// the end: everything else here can be green while no wake-up ever reaches the
+// model, and a mechanism whose failure looks exactly like "no mail arrived"
+// stays broken for weeks. Measured on 26/07/2026, before this existed: passive
+// delivery waited p50 33 min and p90 13.6 h, and nobody could have told the
+// difference between a quiet bus and a dead hook.
+func (d *doctorRun) checkWake(pf *store.PeersFile, peersExist bool) {
+	p := d.p
+	disarmed := fileExists(wakeOffPath(p))
+	if disarmed {
+		d.emitWarn("DISARMED on purpose (%s) — mail waits for a prompt, as with no wake hook at all", wakeOffPath(p))
+	}
+
+	// Only the REGISTRATION depends on settings.json; the watchers and the
+	// journals below are audited whatever the root is (a custom WHISPER_DIR is a
+	// second bus, not a reason to stop looking at it).
+	settings, cmdLine, state := hookState(p, "Stop", "wake-wait")
+	switch {
+	case state == hookSkipped:
+		d.emitOK("hook registration: skipped (custom WHISPER_DIR)")
+	case state == hookNoSettings:
+		d.emitWarn("%s not found", settings)
+	case state == hookPresent:
+		d.emitOK("wake hook installed: %s", cmdLine)
+	case disarmed:
+		// Not a defect while the operator has deliberately turned it off.
+		d.emitWarn("wake hook (Stop → wake-wait) not installed")
+	default:
+		d.emitWarn("wake hook (Stop → wake-wait) missing in %s — mail waits for the next prompt", settings)
+		if d.confirm("install the Stop hook") {
+			d.applyHookInstall(installWakeHook(p))
+		}
+	}
+
+	// Armed watchers, and the records of watchers that are gone. A record left
+	// behind is normal (a watcher killed by `wake off` or by the hook timeout
+	// never runs its cleanup) but it lies about the state of the mechanism, so it
+	// must not survive a doctor run.
+	armed := map[string]bool{}
+	orphans := 0
+	for _, r := range wakeRecords(p) {
+		if watcherAlive(p, r) {
+			armed[r.Peer] = true
+			continue
+		}
+		orphans++
+		d.emitWarn("orphan watcher record %s (peer %s, pid %d gone)", filepath.Base(r.path), r.Peer, r.PID)
+		if d.confirm("remove " + filepath.Base(r.path)) {
+			if os.Remove(r.path) == nil {
+				d.fixedCount++
+				d.info("→ fixed")
+			}
+		}
+	}
+	if len(armed) > 0 {
+		peers := make([]string, 0, len(armed))
+		for id := range armed {
+			peers = append(peers, id)
+		}
+		sort.Strings(peers)
+		d.emitOK("watcher armed for: %s", strings.Join(peers, ", "))
+	} else if orphans == 0 {
+		d.info("no watcher armed right now (one arms at the end of each conversation turn)")
+	}
+
+	// Requested wake-ups vs deliveries that followed them.
+	lag := time.Duration(envInt("WHISPER_WAKE_LAG", 60)) * time.Second
+	since := time.Now().Add(-wakeAuditWindow)
+	wakes := wakeLogSince(p, since)
+	deliveries := deliveryLogSince(p, since)
+	effective := 0
+	for _, w := range wakes {
+		if deliveryFollowed(deliveries, w, lag) {
+			effective++
+		}
+	}
+	days := int(wakeAuditWindow.Hours() / 24)
+	switch {
+	case len(wakes) == 0:
+		d.info("no wake-up requested in the last %dd — nothing to correlate", days)
+		warn.Clear(p, "wake-ineffective", "")
+	case effective == 0 && len(wakes) >= 3:
+		d.emitCrit("%d wake-up(s) requested in %dd, NONE followed by a delivery within %s — the exit-2 contract is not working",
+			len(wakes), days, lag)
+		d.info("check: the Stop hook must carry async+asyncRewake, and %s must be readable", wakeLogPath(p))
+		_ = warn.Write(p, "wake-ineffective", "", map[string]any{
+			"requested": len(wakes), "effective": 0, "window_days": days,
+			"reason": "wake-ups journaled with no delivery behind them — asyncRewake is not waking the model, or check-inbox no longer runs on the woken turn",
+		})
+	case effective < len(wakes):
+		d.emitWarn("%d/%d wake-up(s) followed by a delivery within %s (the rest: turn ended elsewhere, or mail claimed by another session)",
+			effective, len(wakes), lag)
+		warn.Clear(p, "wake-ineffective", "")
+	default:
+		d.emitOK("%d/%d wake-up(s) followed by a delivery within %s", effective, len(wakes), lag)
+		warn.Clear(p, "wake-ineffective", "")
+	}
+
+	// Peers holding mail for a RUNNING session with no watcher armed: mail that
+	// could have been delivered in seconds is waiting for a human instead.
+	if !peersExist {
+		return
+	}
+	running := runningSessions()
+	if len(running) == 0 {
+		d.info("session registry unreadable — cannot tell a closed conversation from a running one, disarmed-peer check skipped")
+		return
+	}
+	now := time.Now().Unix()
+	grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
+	for _, id := range pf.SortedIDs() {
+		if pendingCount(p, id) == 0 || armed[id] || disarmed {
+			warn.Clear(p, "wake-disarmed", id)
+			continue
+		}
+		ms := multi.Load(p.MultiState(id))
+		live := 0
+		for sid, e := range ms.Sessions {
+			if now-e.LastSeen <= grace && running[sid] > 0 {
+				live++
+			}
+		}
+		if live == 0 {
+			warn.Clear(p, "wake-disarmed", id) // nobody there: waiting is correct
+			continue
+		}
+		d.emitWarn("%s : %d pending message(s), %d running session(s), NO watcher armed", id, pendingCount(p, id), live)
+		_ = warn.Write(p, "wake-disarmed", id, map[string]any{
+			"peer": id, "pending": pendingCount(p, id), "running_sessions": live,
+			"reason": "mail waiting for a running session with no watcher — the Stop hook did not arm, or the watcher died early",
+		})
+	}
+}
+
+// wakeAuditWindow bounds the wake-vs-delivery correlation. A week is long enough
+// for a real usage pattern to show and short enough that a defect fixed on
+// Monday stops being reported on Tuesday.
+const wakeAuditWindow = 7 * 24 * time.Hour
+
+type hookPresence int
+
+const (
+	hookMissing hookPresence = iota
+	hookPresent
+	hookNoSettings
+	hookSkipped // custom WHISPER_DIR: not our settings.json to judge
+)
+
+// hookState reports whether ~/.claude/settings.json registers this whisper
+// subcommand under an event.
+//
+// It parses the hook entries instead of substring-matching the file: the name of
+// a subcommand appearing in an unrelated key (an env var, a permission rule,
+// another hook's argument) must not pass for an installed hook.
+func hookState(p store.Paths, event, sub string) (settings, command string, state hookPresence) {
+	home, _ := os.UserHomeDir()
+	if p.Root != filepath.Join(home, ".claude-whisper") {
+		return "", "", hookSkipped
+	}
+	settings = filepath.Join(home, ".claude", "settings.json")
 	b, err := os.ReadFile(settings)
 	if err != nil {
-		d.emitWarn("%s not found", settings)
-		return
+		return settings, "", hookNoSettings
 	}
-	// Parse the actual hook entries instead of substring-matching the whole
-	// file: "check-inbox" appearing in an unrelated key (env var, permission
-	// rule, another hook's comment) must not pass for an installed hook.
 	var root struct {
 		Hooks map[string][]struct {
 			Hooks []struct {
@@ -348,22 +534,15 @@ func (d *doctorRun) checkHook() {
 		} `json:"hooks"`
 	}
 	if json.Unmarshal(b, &root) == nil {
-		for _, entry := range root.Hooks["UserPromptSubmit"] {
+		for _, entry := range root.Hooks[event] {
 			for _, h := range entry.Hooks {
-				if strings.Contains(h.Command, "check-inbox") {
-					d.emitOK("hook installed: %s", h.Command)
-					return
+				if hookRuns(h.Command, sub) {
+					return settings, h.Command, hookPresent
 				}
 			}
 		}
 	}
-	d.emitCrit("hook missing in %s", settings)
-	if d.confirm("install UserPromptSubmit hook") {
-		if installHook(d.p) == "installed" {
-			d.fixedCount++
-			d.info("→ fixed")
-		}
-	}
+	return settings, "", hookMissing
 }
 
 func (d *doctorRun) inboxDirs() []string {
