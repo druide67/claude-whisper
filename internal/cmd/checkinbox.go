@@ -71,11 +71,33 @@ func CheckInbox(args []string) int {
 	_ = json.Unmarshal(raw, &ev)
 
 	// Event-gating as an ALLOWLIST (fail-closed): ONLY UserPromptSubmit may
-	// consume — it is the single event whose stdout injection into the visible
-	// conversation is proven end-to-end. Other events (SessionStart, resumes,
-	// unknown/future ones) render without consuming: an event whose output the
-	// user never sees must not archive a message — that is delivery to nobody.
-	// Render-only costs nothing: the message waits for the next real prompt.
+	// consume. What a hook prints on stdout reaches the model for exactly three
+	// events — SessionStart, UserPromptSubmit, UserPromptExpansion. Every other
+	// event's stdout goes to the debug log and nowhere else (documented, and
+	// verified 26/07/2026 in the shipped binary, which discards the hook_success
+	// attachment for any other hookEvent). An event whose output nobody reads
+	// must not archive a message — that is delivery to nobody. Render-only costs
+	// nothing: the message waits for the next real prompt.
+	//
+	// Stop was evaluated on 26/07/2026 and deliberately left OUT, even though a
+	// Stop hook is exactly what makes a message arriving mid-turn visible at the
+	// END of that turn instead of at the next human prompt:
+	//   - this command renders on plain stdout, which Stop discards — consuming
+	//     there would archive toward the debug log;
+	//   - the Stop channels that DO reach the model (hookSpecificOutput's
+	//     additionalContext, or stderr with exit 2) both keep the turn going,
+	//     i.e. they re-wake the model. That is `whisper wake-wait`'s job, and it
+	//     never consumes on purpose; the woken turn fires UserPromptSubmit
+	//     (measured), so the gain is already there through the one event proven
+	//     to inject. Consuming here as well would race two Stop hooks over one
+	//     file: the loser archives the message the winner just announced.
+	// A Stop run therefore stays harmless: it renders into the void, consumes
+	// nothing, and — like every path here — exits 0, which on Stop is the only
+	// code that lets the turn end.
+	//
+	// SessionStart could consume by the injection rule above, and stays
+	// render-only anyway: a SUBMITTED PROMPT proves someone is reading, a
+	// started session does not (`claude -p`, an editor restoring tabs).
 	consume := ev.Name == "UserPromptSubmit"
 
 	p := store.New()
@@ -126,14 +148,16 @@ func CheckInbox(args []string) int {
 		rc.title = resolveTitle(ev)
 		if rc.consume {
 			rc.ms.Heartbeat(rc.sid, rc.title, rc.now)
+			// Dead sessions of MY peer, and my own sid: their claims are mine to
+			// return, wherever each message turns out to be addressed.
 			for _, dead := range rc.ms.GC(rc.now, rc.grace) {
-				reinboxClaims(p, peer, dead)
+				reinboxClaims(p, dead, "")
 			}
 			reclaimUnknown(rc)
 			// My own leftovers mean a crashed render or a failed archive on a
 			// previous run — re-inbox them so this run re-delivers/re-archives
 			// (re-delivery over loss; my claim dir is normally empty here).
-			reinboxClaims(p, peer, rc.sid)
+			reinboxClaims(p, rc.sid, "")
 			defer func() { _ = multi.Save(p.MultiState(peer), rc.ms) }()
 		}
 	}
@@ -159,17 +183,30 @@ func CheckInbox(args []string) int {
 	hopHard := envInt("WHISPER_HOP_HARD", 20)
 	var items []item
 	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil {
+		m, ok := readMsg(p, f)
+		if !ok {
 			continue
 		}
-		m, err := msg.Parse(b)
-		if err != nil {
+		// A message addressed to ANOTHER peer must never be rendered here. The
+		// inbox directory used to be taken as proof of the addressee, and it is
+		// not one: run/claims/ and run/processing/ are global, and both could
+		// deposit a foreign message into this inbox (see redirectStray). Every
+		// message goes through the check, so a repaired one also gets its
+		// sentinel cleared. Placed before the hop check on purpose — one peer's
+		// hook must not archive another peer's mail, whatever its hop count.
+		to, ok := addressee(p, f, m)
+		if !ok {
+			continue // unusable recipient: sentinel written, left for a human
+		}
+		if to != peer {
+			if consume {
+				redirectStray(p, f, to, m)
+			}
 			continue
 		}
 		if m.HopCount > hopHard {
 			if consume {
-				_ = warn.Write(p, "hop-overflow", strings.TrimSuffix(filepath.Base(f), ".json"), map[string]any{
+				_ = warn.Write(p, "hop-overflow", msgKey(f), map[string]any{
 					"msg_id": m.ID, "from": m.From, "thread": m.Thread, "hop": m.HopCount,
 				})
 				if archiveMsg(p, f) {
@@ -221,7 +258,7 @@ func CheckInbox(args []string) int {
 				continue // someone else escalated first
 			}
 			consumed = append(consumed, it.m.ID+"(escalated)")
-			escalated = append(escalated, strings.TrimSuffix(filepath.Base(it.f), ".json"))
+			escalated = append(escalated, msgKey(it.f))
 		case actStar:
 			if rc.consume && rc.sid != "" {
 				rc.ms.MarkSeen(it.m.ID, rc.sid)
@@ -287,33 +324,66 @@ func journal(p store.Paths, fields map[string]any) {
 }
 
 // route decides what this session may do with one message. The decision for a
-// targeted message depends ONLY on the message's own `session` field and this
-// session's proven identity — never on registry guesses.
+// targeted message depends ONLY on the message's own address and this session's
+// PROVEN identity — never on registry guesses.
+//
+// Trust order, straight from msg.Target(): a session id wins over a title. An id
+// cannot collide, cannot be renamed, and every session has one, whereas a title
+// is optional — measured 26/07/2026, the peers accumulating the most waiting
+// time ran title-less sessions, structurally unaddressable until then. So a
+// message carrying BOTH a title that matches me and an id that does not is
+// refused: the weaker field must never rescue a delivery the stronger one
+// denies.
 func route(rc *runCtx, f string, m *msg.Message) action {
-	target := m.Session
-	if target == "" {
+	sid, title := m.Target()
+	switch {
+	case sid != "":
+		return routeByID(rc, f, m, sid)
+	case title == "":
 		if !rc.consume {
 			return actRender
 		}
 		return actClaim // consume-once via claim (uniform exactly-once)
+	case title == peerid.Broadcast:
+		return routeStar(rc, f, m)
+	default:
+		return routeByTitle(rc, f, m, peerid.NormalizeTitle(title))
 	}
-	if target == peerid.Broadcast {
-		if !rc.consume || rc.sid == "" {
-			return actRender // degraded/non-consuming: show, never consume
-		}
-		if rc.ms.HasSeen(m.ID, rc.sid) {
-			// already rendered here — but re-check archival (a sibling may
-			// have gone stale meanwhile)
-			tryArchiveMulti(rc.p, rc.ms, f, m.ID, rc.now, rc.grace)
-			return actSkip
-		}
-		return actStar
-	}
+}
 
-	// Targeted message.
-	target = peerid.NormalizeTitle(target)
+// routeByID routes a message addressed to ONE session id.
+//
+// No title fallback and no re-identification: an id is never renamed, so a
+// mismatch is a real mismatch. A session whose own id failed validation
+// (rc.sid == "") cannot equal a non-empty target, which is precisely the
+// invariant we want — an identity that cannot be proven never consumes somebody
+// else's mail. Same for a malformed or foreign id in the message: it matches
+// nobody here, so the worst case stays a loud wait.
+func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
+	if rc.consume && rc.sid != "" && rc.sid == target {
+		warn.Clear(rc.p, "unrouted-pending", msgKey(f))
+		return actClaim
+	}
+	if expiredTargeted(rc, f) {
+		return actEscalate
+	}
+	// Waiting. An id the registry does not show as live is worth surfacing NOW
+	// in doctor/whisperbar rather than at the escalation timeout: a malformed,
+	// retired or foreign-namespace id can never match anyone, and 8h of silence
+	// is how the 26/07 mis-routing stayed invisible for weeks. The registry is
+	// advisory only — this writes a sentinel, it decides nothing.
+	if rc.consume && rc.sid != "" && !rc.ms.Live(target, rc.now, rc.grace) {
+		_ = warn.Write(rc.p, "unrouted-pending", msgKey(f), map[string]any{
+			"msg_id": m.ID, "from": m.From, "target_session_id": truncRunes(target, 64),
+		})
+	}
+	return actSkip
+}
+
+// routeByTitle routes a message addressed to one session title.
+func routeByTitle(rc *runCtx, f string, m *msg.Message, target string) action {
 	if rc.consume && rc.sid != "" && rc.title != "" && rc.title == target {
-		warn.Clear(rc.p, "unrouted-pending", strings.TrimSuffix(filepath.Base(f), ".json"))
+		warn.Clear(rc.p, "unrouted-pending", msgKey(f))
 		return actClaim
 	}
 	// Re-identification: I carried this title until recently, the message
@@ -324,24 +394,43 @@ func route(rc *runCtx, f string, m *msg.Message) action {
 	if rc.consume && rc.sid != "" {
 		if e := rc.ms.Sessions[rc.sid]; e != nil && e.PrevTitle == target &&
 			mtimeOf(f) < e.RenamedAt && !rc.ms.AnyLiveTitled(target, rc.now, rc.grace) {
-			warn.Clear(rc.p, "unrouted-pending", strings.TrimSuffix(filepath.Base(f), ".json"))
+			warn.Clear(rc.p, "unrouted-pending", msgKey(f))
 			return actClaim
 		}
 	}
-	// Not mine. Escalate if it has waited past the route timeout — any
-	// consuming session may do this, even a degraded one (the escalation
-	// claim is a direct inbox→archive rename, no sid needed).
-	if rc.consume && rc.now-mtimeOf(f) > rc.timeout {
+	if expiredTargeted(rc, f) {
 		return actEscalate
 	}
 	// Waiting. If nobody live carries the title, make it visible NOW in
 	// doctor/whisperbar rather than 8h from now.
 	if rc.consume && rc.sid != "" && !rc.ms.AnyLiveTitled(target, rc.now, rc.grace) {
-		_ = warn.Write(rc.p, "unrouted-pending", strings.TrimSuffix(filepath.Base(f), ".json"), map[string]any{
+		_ = warn.Write(rc.p, "unrouted-pending", msgKey(f), map[string]any{
 			"msg_id": m.ID, "from": m.From, "target_session": truncRunes(target, 64),
 		})
 	}
 	return actSkip
+}
+
+// routeStar routes a '*' message: every live session renders it once.
+func routeStar(rc *runCtx, f string, m *msg.Message) action {
+	if !rc.consume || rc.sid == "" {
+		return actRender // degraded/non-consuming: show, never consume
+	}
+	if rc.ms.HasSeen(m.ID, rc.sid) {
+		// already rendered here — but re-check archival (a sibling may have
+		// gone stale meanwhile)
+		tryArchiveMulti(rc.p, rc.ms, f, m.ID, rc.now, rc.grace)
+		return actSkip
+	}
+	return actStar
+}
+
+// expiredTargeted reports whether a targeted message that is not mine has waited
+// past the route timeout, i.e. must be escalated. Any consuming session may do
+// it, even a degraded one: the escalation claim is a direct inbox→archive
+// rename, so it needs no sid.
+func expiredTargeted(rc *runCtx, f string) bool {
+	return rc.consume && rc.now-mtimeOf(f) > rc.timeout
 }
 
 // claim moves f into this session's claim directory (run/claims/<sid>/) — an
@@ -377,8 +466,8 @@ func archiveClaimed(rc *runCtx, claimed string, m *msg.Message) {
 func escalationBanner(rc *runCtx, f string, m *msg.Message) string {
 	archivePath := filepath.Join(rc.p.Archive(), filepath.Base(f))
 	hours := (rc.now - mtimeOf(f)) / 3600
-	return fmt.Sprintf("\n> ⚠ **undelivered**: message from **%s** (%s) targeted session “%s” — no session with this title for %dh. Escalated (metadata only). Content: Read %s",
-		m.From, shortTime(m.Timestamp), truncRunes(peerid.NormalizeTitle(m.Session), 64), hours, archivePath)
+	return fmt.Sprintf("\n> ⚠ **undelivered**: message from **%s** (%s) targeted %s — nobody answered for %dh. Escalated (metadata only). Content: Read %s",
+		m.From, shortTime(m.Timestamp), targetLabel(m), hours, archivePath)
 }
 
 // escalateClaim consumes an escalated message: the inbox→archive rename IS the
@@ -389,19 +478,51 @@ func escalateClaim(rc *runCtx, f string, m *msg.Message) bool {
 	if err := os.Rename(f, filepath.Join(rc.p.Archive(), base)); err != nil {
 		return false
 	}
-	key := strings.TrimSuffix(base, ".json")
-	_ = warn.Write(rc.p, "unrouted", key, map[string]any{
-		"msg_id": m.ID, "from": m.From, "target_session": truncRunes(peerid.NormalizeTitle(m.Session), 64),
-	})
+	key := msgKey(f)
+	fields := map[string]any{"msg_id": m.ID, "from": m.From}
+	// Which address went unanswered — the id when there is one, since that is
+	// the field routing obeyed. Only the relevant key is emitted: a reader of
+	// state/warnings/ must already tolerate absent keys, and an empty
+	// target_session would claim a title that was never in the message.
+	if sid, _ := m.Target(); sid != "" {
+		fields["target_session_id"] = truncRunes(sid, 64)
+	} else {
+		fields["target_session"] = truncRunes(peerid.NormalizeTitle(m.Session), 64)
+	}
+	_ = warn.Write(rc.p, "unrouted", key, fields)
 	warn.Clear(rc.p, "unrouted-pending", key)
 	rc.ms.Forget(m.ID)
 	return true
 }
 
-// reinboxClaims returns a dead session's claimed-but-unarchived messages to
-// the inbox so the normal flow re-delivers them (crash between claim and
-// render — re-delivery over loss).
-func reinboxClaims(p store.Paths, peer, sid string) {
+// targetLabel describes where a targeted message was addressed, for a human
+// reading a banner. The id is truncated like the title: a hand-written file or a
+// transport deposit can carry anything shaped like a string.
+func targetLabel(m *msg.Message) string {
+	if sid, _ := m.Target(); sid != "" {
+		return "session id " + truncRunes(sid, 64)
+	}
+	return fmt.Sprintf("session “%s”", truncRunes(peerid.NormalizeTitle(m.Session), 64))
+}
+
+// reinboxClaims returns a session's claimed-but-unarchived messages to the inbox
+// so the normal flow re-delivers them (crash between claim and render —
+// re-delivery over loss).
+//
+// The destination comes from the MESSAGE, not from the caller: until 26/07/2026
+// it was the inbox of whichever peer's hook happened to be running, while
+// run/claims/ is a GLOBAL directory keyed by session id. One peer's hook could
+// therefore move another peer's mail into its own inbox — and then render it,
+// since nothing downstream checked the addressee either.
+//
+// `mine`, when non-empty, restricts the walk to messages addressed to that peer.
+// reclaimUnknown needs it: with one registry per peer and one claims tree for all
+// of them, every OTHER peer's sessions look "unknown", and re-inboxing a foreign
+// LIVE session's claim races its archive. The archive then fails with ENOENT,
+// which archiveFile reports as success — rightly, for its own winner — and the
+// message is delivered a second time. A twice-executed instruction is the exact
+// failure that produced contradictory production orders on 26/07.
+func reinboxClaims(p store.Paths, sid, mine string) {
 	dir := filepath.Join(p.Root, "run", "claims", sid)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -411,18 +532,34 @@ func reinboxClaims(p store.Paths, peer, sid string) {
 		if !isMsg(e.Name()) {
 			continue
 		}
-		dst := filepath.Join(p.Inbox(peer), e.Name())
+		src := filepath.Join(dir, e.Name())
+		m, ok := readMsg(p, src)
+		if !ok {
+			continue // sentinel written, file left where a human can find it
+		}
+		to, ok := addressee(p, src, m)
+		if !ok {
+			continue
+		}
+		if mine != "" && to != mine {
+			continue // another peer's business — its own hook will handle it
+		}
+		if err := store.EnsureDir(p.Inbox(to)); err != nil {
+			continue
+		}
+		dst := filepath.Join(p.Inbox(to), e.Name())
 		if fileExists(dst) {
 			continue // basename collision — defer, never overwrite
 		}
-		_ = os.Rename(filepath.Join(dir, e.Name()), dst)
+		_ = os.Rename(src, dst)
 	}
 	_ = os.Remove(dir) // best-effort, only if empty
 }
 
 // reclaimUnknown re-inboxes claims held by sids absent from the registry
 // entirely (state file lost/reset — their liveness is unknowable, so their
-// claims must not be stranded).
+// claims must not be stranded). Bounded to messages addressed to THIS peer: see
+// reinboxClaims for why a foreign claim must be left alone.
 func reclaimUnknown(rc *runCtx) {
 	root := filepath.Join(rc.p.Root, "run", "claims")
 	entries, err := os.ReadDir(root)
@@ -434,7 +571,7 @@ func reclaimUnknown(rc *runCtx) {
 			continue
 		}
 		if _, known := rc.ms.Sessions[e.Name()]; !known {
-			reinboxClaims(rc.p, rc.peer, e.Name())
+			reinboxClaims(rc.p, e.Name(), rc.peer)
 		}
 	}
 }
@@ -557,7 +694,7 @@ func archiveMsg(p store.Paths, f string) bool {
 	if !archiveFile(p, f) {
 		return false
 	}
-	warn.Clear(p, "delivery-retry", strings.TrimSuffix(filepath.Base(f), ".json"))
+	warn.Clear(p, "delivery-retry", msgKey(f))
 	return true
 }
 
@@ -595,9 +732,15 @@ func archiveFile(p store.Paths, f string) bool {
 // --- collection & helpers ---------------------------------------------------
 
 // collectMessages returns this peer's inbox messages plus any run/processing
-// stray addressed to it (a crashed VS Code leader may strand messages there).
-// run/claims/ is NOT collected here — live claims are owned; dead
-// sessions' claims are re-inboxed by the GC path.
+// stray (a crashed VS Code leader may strand messages there). run/claims/ is NOT
+// collected here — live claims are owned; dead sessions' claims are re-inboxed
+// by the GC path.
+//
+// It deliberately does NOT decide who a message belongs to: the addressee lives
+// in the message, and the caller parses each file exactly once and checks
+// `to == peer` there. Filtering here used to be done for run/processing only,
+// which quietly stranded a stray addressed to somebody else for good; the caller
+// sends it home instead.
 func collectMessages(p store.Paths, peer string) []string {
 	var out []string
 	inbox := p.Inbox(peer)
@@ -617,17 +760,77 @@ func collectMessages(p store.Paths, peer string) []string {
 			if fileExists(filepath.Join(inbox, e.Name())) {
 				continue // basename collision → defer
 			}
-			b, err := os.ReadFile(filepath.Join(proc, e.Name()))
-			if err != nil {
-				continue
-			}
-			if m, err := msg.Parse(b); err == nil && m.To == peer {
-				out = append(out, filepath.Join(proc, e.Name()))
-			}
+			out = append(out, filepath.Join(proc, e.Name()))
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// readMsg reads and parses a message file. A file named msg-*.json is always
+// complete (every writer goes through store.AtomicWrite), so one that cannot be
+// read or parsed is a real defect holding a real message: it gets an
+// `undeliverable` sentinel and is left exactly where it is. Silently skipping it
+// — the behaviour until 26/07/2026 — stalled it forever with nothing to see.
+func readMsg(p store.Paths, f string) (*msg.Message, bool) {
+	b, err := os.ReadFile(f)
+	if err != nil {
+		_ = warn.Write(p, "undeliverable", msgKey(f), map[string]any{
+			"file": f, "reason": "unreadable", "error": err.Error(),
+		})
+		return nil, false
+	}
+	m, err := msg.Parse(b)
+	if err != nil {
+		_ = warn.Write(p, "undeliverable", msgKey(f), map[string]any{
+			"file": f, "reason": "unparseable JSON", "error": err.Error(),
+		})
+		return nil, false
+	}
+	return m, true
+}
+
+// addressee returns the peer a message is addressed to. A `to` that is missing or
+// malformed cannot be honoured and must not be guessed — dropping the file would
+// lose somebody's mail and handing it to the current reader is the mis-delivery
+// the routing rules exist to prevent — so it stays put behind a sentinel.
+func addressee(p store.Paths, f string, m *msg.Message) (string, bool) {
+	if !peerid.Valid(m.To) {
+		_ = warn.Write(p, "undeliverable", msgKey(f), map[string]any{
+			"file": f, "reason": "unusable recipient", "msg_id": m.ID,
+			"from": m.From, "to": truncRunes(m.To, 80),
+		})
+		return "", false
+	}
+	warn.Clear(p, "undeliverable", msgKey(f))
+	return m.To, true
+}
+
+// redirectStray sends a message found in the wrong place to the inbox of the peer
+// it is addressed to.
+//
+// The sentinel is NOT cleared on success, for the same reason hop-overflow is
+// not: the delivery is repaired, the cause is not. A message can only end up in
+// a foreign inbox through a defect (the pre-26/07 reinboxClaims, a hand-rolled
+// mv, an old binary), and self-healing in silence is how a leak between peers
+// survives for weeks.
+func redirectStray(p store.Paths, f, to string, m *msg.Message) {
+	fields := map[string]any{
+		"msg_id": m.ID, "from": m.From, "to": to, "found_in": filepath.Dir(f),
+	}
+	dst := filepath.Join(p.Inbox(to), filepath.Base(f))
+	if fileExists(dst) {
+		fields["status"] = "already pending in the right inbox — left in place, never overwritten"
+	} else if err := store.EnsureDir(p.Inbox(to)); err != nil {
+		fields["status"] = "cannot create the recipient inbox — left in place"
+		fields["error"] = err.Error()
+	} else if err := os.Rename(f, dst); err != nil {
+		fields["status"] = "move failed — left in place, still deliverable"
+		fields["error"] = err.Error()
+	} else {
+		fields["status"] = "moved to the recipient's inbox"
+	}
+	_ = warn.Write(p, "misfiled", msgKey(f), fields)
 }
 
 func suggestPeer(p store.Paths, cwd string) string {
@@ -645,6 +848,11 @@ func suggestPeer(p store.Paths, cwd string) string {
 func isMsg(name string) bool {
 	return strings.HasPrefix(name, "msg-") && strings.HasSuffix(name, ".json")
 }
+
+// msgKey is the sentinel key of a message file: its basename without .json,
+// which for every writer equals the msg-id. One key per message means a
+// repeating condition rewrites one file instead of flooding state/warnings/.
+func msgKey(f string) string { return strings.TrimSuffix(filepath.Base(f), ".json") }
 
 func fileExists(path string) bool { _, err := os.Stat(path); return err == nil }
 

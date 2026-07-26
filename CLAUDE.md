@@ -56,7 +56,9 @@ The `UserPromptSubmit` hook is the event loop — runs at every prompt, 0 tokens
 
 `cmd/whisper/main.go` dispatches to one function per subcommand:
 - **CLI**: `whisper send|broadcast|list|clean|init|rehome|doctor`
-- **Hook**: `whisper check-inbox` — reads the Claude Code event JSON on stdin, renders pending messages on stdout (plain text, exit 0), archives what it delivered. Consuming (archiving) is gated by an event ALLOWLIST of exactly ONE event — `UserPromptSubmit` — the only one whose stdout injection into the visible conversation is proven end-to-end. Every other event (`SessionStart`, resumes, unknown/future ones) renders without consuming, so a message is never archived toward a surface that can't display it. Measured consequence (26/07/2026): `SessionStart` accounted for 52 of 231 journal lines and 12 % of messages were rendered there before being consumed at the next prompt — a deliberate double render, re-delivery over loss. Note the instrumentation blind spot: a non-consuming pass journals `rendered: N` but no msg-ids, so what it showed cannot be reconstructed exactly.
+- **Hook**: `whisper check-inbox` — reads the Claude Code event JSON on stdin, renders pending messages on stdout (plain text, exit 0), archives what it delivered. Consuming (archiving) is gated by an event ALLOWLIST of exactly ONE event — `UserPromptSubmit`. Every other event (`SessionStart`, `Stop`, resumes, unknown/future ones) renders without consuming, so a message is never archived toward a surface that can't display it. Measured consequence (26/07/2026): `SessionStart` accounted for 52 of 231 journal lines and 12 % of messages were rendered there before being consumed at the next prompt — a deliberate double render, re-delivery over loss.
+  - **Why not `Stop`** (evaluated and rejected 26/07/2026, despite the appeal of delivering a message that arrives mid-turn at the END of that turn): plain stdout is added to the context for exactly three events — `SessionStart`, `UserPromptSubmit`, `UserPromptExpansion`. For every other event it goes to the debug log and nowhere else (documented, and verified in the shipped binary, which drops the `hook_success` attachment for any other `hookEvent`). The `Stop` channels that DO reach the model (`additionalContext`, or stderr with exit 2) both keep the turn going, i.e. they re-wake the model — that is `whisper wake-wait`'s job, and it never consumes on purpose. Since the woken turn fires `UserPromptSubmit` (measured), the gain is already there via the one event proven to inject; consuming in `check-inbox` too would race two `Stop` hooks over one file. On `Stop`, exit 2 means "don't stop", so every path here keeps exiting 0.
+  - `SessionStart` could consume by that rule and stays render-only anyway: a submitted prompt proves someone is reading, a started session does not (`claude -p`, an editor restoring tabs).
 - **SSH transport**: `whisper spool-server <peer-id>` — forced-command target for remote peers. Spool-only: verbs `fetch`/`deposit`/`confirm` from `$SSH_ORIGINAL_COMMAND` are whitelisted and never evaluated; the peer-id is the trust anchor frozen in `authorized_keys`; `deposit` forces `from == peer-id`, validates the recipient against `peers.json` (fail-closed if absent), bounds stdin, rejects anything `check-inbox` couldn't later parse, never overwrites, and caps the per-recipient backlog.
 
 ### Internal packages
@@ -68,16 +70,18 @@ The `UserPromptSubmit` hook is the event loop — runs at every prompt, 0 tokens
 - `internal/multi` — multi-session state (see below).
 - `internal/cmd` — one function per subcommand, each returning an exit code.
 
-### Session-title routing (multi-session)
+### Session routing (multi-session)
 
-Several Claude Code conversations can share one project/peer; a message can target ONE of them by its user-set session title (the rename pencil in the UI): `whisper send -s "Some-Title" <peer> …`. Rules, in order of trust:
+Several Claude Code conversations can share one project/peer; a message can target ONE of them, by session id (`session_id`, filled automatically on a reply — see `send`) or by user-set session title (`session`, the rename pencil in the UI): `whisper send -s "Some-Title" <peer> …`. Rules, in order of trust:
 
-- **The message's own `session` field alone decides its fate.** A session that cannot prove its identity (no/invalid `session_id`, unreadable state) never consumes a targeted message — mis-delivery is structurally impossible, worst case is a loud wait.
+- **The message's own address alone decides its fate.** A session that cannot prove its identity (no/invalid `session_id`, unreadable state) never consumes a targeted message — mis-delivery is structurally impossible, worst case is a loud wait.
+- **The id wins over the title** (`msg.Target()`): an id cannot collide, cannot be renamed, and every session has one, while a title is optional — measured 26/07/2026, the peers accumulating the most waiting time ran title-less sessions, structurally unaddressable before id routing. A message carrying BOTH a title that matches and an id that does not is REFUSED: the weaker field never rescues a delivery the stronger one denies. No re-identification applies to an id (nothing to rename).
+- **The recipient decides which inbox, not the directory.** `to != peer` is checked before anything is rendered: `run/claims/` and `run/processing/` are global, so a foreign message can physically sit in the wrong inbox. It is moved to the right one with a `misfiled` sentinel (kept after the move: the delivery is repaired, the defect that misplaced it is not). A message whose `to` is unusable, or that cannot be parsed, stays exactly where it is behind an `undeliverable` sentinel — dropping it loses mail, rendering it is mis-delivery.
 - Identity = the hook event's `session_title` (undocumented field; absent = anonymous), **confirmed against the last `custom-title` record in the transcript tail before any claim** — the event value can lag one beat behind a UI rename.
-- **Exactly-once via owned claims**: delivery renames the file into `run/claims/<session-id>/` before anything is emitted. Claims of dead sessions (heartbeat past `WHISPER_SESSION_GRACE`, default 36h) are re-inboxed; a session re-delivers its own leftovers on its next run (re-delivery over loss, always).
+- **Exactly-once via owned claims**: delivery renames the file into `run/claims/<session-id>/` before anything is emitted. Claims of dead sessions (heartbeat past `WHISPER_SESSION_GRACE`, default 36h) are re-inboxed — into the inbox of the peer each message is ADDRESSED to, never the running peer's. One claims tree serves every peer while each registry knows only its own sessions, so the reclaim of "unknown" sids is bounded to messages addressed to the running peer: re-inboxing a foreign LIVE claim races its archive, and that race delivers the message twice. A session re-delivers its own leftovers on its next run (re-delivery over loss, always).
 - `-s '*'` broadcasts: every live session renders it, archived once all have seen it (seen-sets in `state/multi/<peer>.json`, mutated under flock).
 - No `-s` = classic consume-once, byte-identical to the historical behavior.
-- **Escalation**: a targeted message unclaimed past `WHISPER_ROUTE_TIMEOUT` (default 8h) is handed to the next consuming session as *metadata only* (from/target/archive path — never the content) with an `unrouted` sentinel; an `unrouted-pending` sentinel appears as soon as no live session carries the title. `'*'` never escalates before the grace.
+- **Escalation**: a targeted message unclaimed past `WHISPER_ROUTE_TIMEOUT` (default 8h) is handed to the next consuming session as *metadata only* (from/target/archive path — never the content) with an `unrouted` sentinel; an `unrouted-pending` sentinel appears as soon as no live session carries the target (title or id). Same for both addressing modes. `'*'` never escalates before the grace.
 - Title grammar (enforced at `send` AND `spool deposit` — the field arrives from the network): NFC-normalized, trimmed, ≤ 64 runes, no control characters, `*` reserved.
 - Renames re-identify: a message sent to your OLD title before you renamed still finds you (bounded by the rename observation instant — never by the registry, which is advisory only, e.g. for the send-time "nobody carries this title" warning and `whisper list --sessions`).
 
@@ -100,6 +104,8 @@ Several Claude Code conversations can share one project/peer; a message can targ
 
 `thread` (via `-t`) and `in_reply_to` (via `-r`) are optional. `hop_count` follows the explicit reply chain and powers loop detection (soft warning past `WHISPER_HOP_MAX`, hard drop + sentinel past `WHISPER_HOP_HARD`).
 
+Four more optional fields carry the addressing (all absent in the historical format, which stays byte-identical): `session`/`session_id` say WHICH session of the recipient must read it (see Session routing), `from_session_id`/`from_session` say which session wrote it — filled by `send` on every message, no flag involved, so a reply can find the conversation that asked.
+
 ### The filesystem contract
 
 The on-disk layout is a public interface — external tools (menu-bar apps, editor extensions) read it directly. Treat any change to these as a breaking change:
@@ -108,7 +114,7 @@ The on-disk layout is a public interface — external tools (menu-bar apps, edit
 - `state/config.json` — `{autoGlobal, modePerPeer}` (delivery modes for UI integrations)
 - `state/recent-sends.json` — anti-duplicate ledger
 - `state/pair-ledger.json` — sliding-window ledger of the anti-loop pair circuit breaker
-- `state/warnings/*.warn` — fail-loud sentinels
+- `state/warnings/*.warn` — fail-loud sentinels. New kinds appear over time (`doctor` enumerates the directory rather than a list), and a given kind only emits the keys that apply: an `unrouted` for an id target carries `target_session_id`, one for a title target carries `target_session`. A reader must tolerate absent keys.
 - `.whisper-peer` — peer-id file in each project root (gitignored)
 
 ### Hook output

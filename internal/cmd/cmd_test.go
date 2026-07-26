@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/druide67/claude-whisper/internal/msg"
+	"github.com/druide67/claude-whisper/internal/multi"
 	"github.com/druide67/claude-whisper/internal/store"
 )
 
@@ -441,6 +442,140 @@ func TestVerifyBeforeClaimTranscriptWins(t *testing.T) { // E1
 	}
 }
 
+// --- targeted session routing, by id ------------------------------------------
+
+// putMsg writes a message file straight into dir, bypassing `send`: these tests
+// need messages in places send would never write to (a claim dir, another peer's
+// inbox) and fields send does not expose (a raw session_id target).
+func putMsg(t *testing.T, dir string, m *msg.Message) string {
+	t.Helper()
+	if err := store.EnsureDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if m.Timestamp == "" {
+		m.Timestamp = msg.FormatTimestamp(time.Now())
+	}
+	b, err := msg.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(dir, m.ID+".json")
+	if err := os.WriteFile(f, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// TestTargetedByIDReachesATitlelessSession is the point of id routing: measured
+// 26/07/2026, the peers carrying the most waiting time ran sessions with no
+// title, which title-only routing could never address.
+func TestTargetedByIDReachesATitlelessSession(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-aa01", From: "alice", To: "bob",
+		Content: "for-session-B", SessionID: "sessBBBB2",
+	})
+
+	// The other anonymous session must not see it — before id routing, one of
+	// the two would have consumed it on a coin flip.
+	out, _ := capture(t, ev("sessAAAA1", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "for-session-B") {
+		t.Fatal("id-targeted message rendered to the WRONG session")
+	}
+	if countInbox(p, "bob") != 1 {
+		t.Fatal("message must still be waiting")
+	}
+	// A session that cannot prove its identity never consumes a targeted message.
+	out, _ = capture(t, `{"hook_event_name":"UserPromptSubmit","session_id":"!!"}`,
+		func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "for-session-B") || countInbox(p, "bob") != 1 {
+		t.Fatal("degraded session consumed an id-targeted message")
+	}
+	// The addressed session gets it, exactly once, with no title anywhere.
+	out, _ = capture(t, ev("sessBBBB2", ""), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "for-session-B") {
+		t.Fatal("id-targeted message NOT delivered to the addressed session")
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("delivered id-targeted message must be archived")
+	}
+}
+
+// TestTargetedIDBeatsTitle pins the trust order: the id decides alone, so a
+// title that matches must not rescue a delivery the id denies.
+func TestTargetedIDBeatsTitle(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-bb01", From: "alice", To: "bob",
+		Content: "id-decides", Session: "SEO", SessionID: "sessOTHER1",
+	})
+
+	out, _ := capture(t, ev("sessSEO123", "SEO"), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "id-decides") {
+		t.Fatal("a matching title must not override a mismatching id")
+	}
+	if countInbox(p, "bob") != 1 {
+		t.Fatal("message must still be waiting")
+	}
+	// Symmetrically, the addressed session takes it even though its title is
+	// NOT the one in the message: the title is not part of the decision.
+	out, _ = capture(t, ev("sessOTHER1", "DEV"), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "id-decides") {
+		t.Fatal("the addressed id must be served regardless of the title field")
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("delivered message must be archived")
+	}
+}
+
+// TestTargetedByIDPendingThenEscalates covers the fate of a message addressed to
+// a session that never comes back: visible at once via a sentinel, escalated as
+// metadata only after the timeout — never silently consumed by a bystander.
+func TestTargetedByIDPendingThenEscalates(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	f := putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-cc01", From: "alice", To: "bob",
+		Content: "private-payload", SessionID: "sessGONE12",
+	})
+
+	capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	warns, _ := filepath.Glob(filepath.Join(p.Warnings(), "unrouted-pending-*.warn"))
+	if len(warns) != 1 {
+		t.Fatalf("an id nobody live carries must be flagged NOW, found %d sentinels", len(warns))
+	}
+	b, _ := os.ReadFile(warns[0])
+	if !strings.Contains(string(b), "sessGONE12") {
+		t.Errorf("the pending sentinel must name the unreachable id: %s", b)
+	}
+
+	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
+	old := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(f, old, old)
+	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "undelivered") || !strings.Contains(out, "sessGONE12") {
+		t.Fatalf("escalation banner must name the id target: %q", out)
+	}
+	if strings.Contains(out, "private-payload") {
+		t.Error("escalation must be METADATA ONLY, never the content")
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("escalated message must be archived")
+	}
+	warns, _ = filepath.Glob(filepath.Join(p.Warnings(), "unrouted-*.warn"))
+	if len(warns) != 0 {
+		t.Errorf("a rendered escalation must leave no unrouted sentinel behind, found %v", warns)
+	}
+}
+
 func TestSendSessionGrammar(t *testing.T) {
 	sandbox(t)
 	initPeer(t, "alice")
@@ -506,6 +641,158 @@ func TestCheckInboxArchiveFailureFailsLoud(t *testing.T) { // archive failure + 
 func globClaims(p store.Paths) []string {
 	out, _ := filepath.Glob(filepath.Join(p.Root, "run", "claims", "*", "msg-*.json"))
 	return out
+}
+
+// --- the addressee decides which inbox, always ---------------------------------
+
+// deadSession registers sid in peer's registry with an expired heartbeat, so the
+// next consuming run garbage-collects it.
+func deadSession(t *testing.T, p store.Paths, peer, sid string) {
+	t.Helper()
+	t.Setenv("WHISPER_SESSION_GRACE", "10")
+	ms := multi.Load(p.MultiState(peer))
+	ms.Heartbeat(sid, "", time.Now().Unix()-1000)
+	if err := multi.Save(p.MultiState(peer), ms); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDeadClaimGoesBackToItsOWNRecipient — run/claims/ is a GLOBAL directory
+// keyed by session id, and until 26/07/2026 reinboxClaims returned whatever it
+// found there into the inbox of the peer whose hook happened to be running.
+func TestDeadClaimGoesBackToItsOWNRecipient(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	initPeer(t, "carol")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, filepath.Join(p.Root, "run", "claims", "sessDEAD12"), &msg.Message{
+		ID: "msg-1000-dd01", From: "alice", To: "carol", Content: "carols-mail",
+	})
+	deadSession(t, p, "bob", "sessDEAD12")
+
+	out, _ := capture(t, ev("sessBOB1234", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "carols-mail") {
+		t.Fatal("bob rendered a message addressed to carol")
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Fatal("carol's message must never land in bob's inbox")
+	}
+	if countInbox(p, "carol") != 1 {
+		t.Fatal("the re-inboxed message must go to its own recipient")
+	}
+	if n := len(globClaims(p)); n != 0 {
+		t.Errorf("the dead claim must be emptied, %d file(s) left", n)
+	}
+}
+
+// TestForeignLiveClaimIsLeftAlone — one registry per peer, one claims tree for
+// all of them, so reclaimUnknown saw every OTHER peer's sessions as "unknown"
+// and reclaimed their live claims. Racing a claim's archive is a double
+// delivery: the loser's rename fails with ENOENT, which archiveFile reports as
+// success, while the file is back in an inbox to be delivered again.
+func TestForeignLiveClaimIsLeftAlone(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	initPeer(t, "carol")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	claim := putMsg(t, filepath.Join(p.Root, "run", "claims", "sessCAROL12"), &msg.Message{
+		ID: "msg-1000-ee01", From: "alice", To: "carol", Content: "in-flight-for-carol",
+	})
+
+	out, _ := capture(t, ev("sessBOB1234", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "in-flight-for-carol") {
+		t.Fatal("bob rendered a message another peer's session was delivering")
+	}
+	if !fileExists(claim) {
+		t.Fatal("bob's hook moved a foreign LIVE claim — that races its archive")
+	}
+	if countInbox(p, "bob") != 0 || countInbox(p, "carol") != 0 {
+		t.Error("an in-flight foreign claim must not be re-inboxed anywhere")
+	}
+}
+
+// TestStrayInTheWrongInboxIsSentHomeLoudly — the inbox directory was taken as
+// proof of the addressee. It is not one, so `to` is checked before anything is
+// rendered, and a stray goes home rather than being dropped or read by the
+// wrong peer. The sentinel is NOT cleared on success: the delivery is repaired,
+// the defect that misplaced the file is not.
+func TestStrayInTheWrongInboxIsSentHomeLoudly(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	initPeer(t, "carol")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-ff01", From: "alice", To: "carol", Content: "not-for-bob",
+	})
+	// A run/processing stray addressed elsewhere used to be skipped forever.
+	putMsg(t, filepath.Join(p.Root, "run", "processing"), &msg.Message{
+		ID: "msg-1000-ff02", From: "alice", To: "carol", Content: "stranded-for-carol",
+	})
+
+	out, _ := capture(t, ev("sessBOB1234", ""), func() int { return CheckInbox(nil) })
+	for _, leak := range []string{"not-for-bob", "stranded-for-carol"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("bob rendered %q, which is addressed to carol", leak)
+		}
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("the stray must leave bob's inbox")
+	}
+	if countInbox(p, "carol") != 2 {
+		t.Errorf("both strays must reach carol, got %d", countInbox(p, "carol"))
+	}
+	warns, _ := filepath.Glob(filepath.Join(p.Warnings(), "misfiled-*.warn"))
+	if len(warns) != 2 {
+		t.Errorf("each misfiled message must stay visible, found %d sentinel(s)", len(warns))
+	}
+}
+
+// TestUnusableMessageStaysPutAndFailsLoud — a msg-*.json is always complete
+// (every writer goes through AtomicWrite), so one that cannot be parsed, or that
+// names no valid recipient, is a real defect holding a real message. Skipping it
+// in silence stalled it forever with nothing to see.
+func TestUnusableMessageStaysPutAndFailsLoud(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	if err := os.WriteFile(filepath.Join(p.Inbox("bob"), "msg-1000-9a01.json"),
+		[]byte("{ truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-9a02", From: "alice", To: "../escape", Content: "bad-recipient",
+	})
+
+	out, _ := capture(t, ev("sessBOB1234", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "bad-recipient") {
+		t.Fatal("a message with an unusable recipient must not be delivered to whoever is around")
+	}
+	if countInbox(p, "bob") != 2 {
+		t.Error("an unusable message must stay exactly where a human can find it")
+	}
+	warns, _ := filepath.Glob(filepath.Join(p.Warnings(), "undeliverable-*.warn"))
+	if len(warns) != 2 {
+		t.Errorf("both unusable messages must be flagged, found %d", len(warns))
+	}
+
+	// Repair the recipient by hand: the condition is resolved, so the sentinel
+	// must go away on its own — every message goes through the check, not just
+	// the suspicious ones.
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-9a02", From: "alice", To: "bob", Content: "bad-recipient",
+	})
+	out, _ = capture(t, ev("sessBOB1234", ""), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "bad-recipient") {
+		t.Error("the repaired message must be delivered")
+	}
+	warns, _ = filepath.Glob(filepath.Join(p.Warnings(), "undeliverable-msg-1000-9a02.warn"))
+	if len(warns) != 0 {
+		t.Error("a resolved undeliverable sentinel must be auto-cleared")
+	}
 }
 
 // --- spool-server -----------------------------------------------------------
