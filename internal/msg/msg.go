@@ -27,6 +27,47 @@ type Message struct {
 	// peer, addressed by its user-set title ("*" = every live session).
 	// Absent = classic peer-level delivery. Pre-existing consumers ignore it.
 	Session string `json:"session,omitempty"`
+	// SessionID routes to ONE session by its session id instead of its title.
+	// Titles are optional — measured 26/07/2026: of the peers carrying the most
+	// waiting time, several run title-less sessions, which `session` can never
+	// address. An id is always there, so this is the only field that makes every
+	// session reachable. Both may be set; the id wins, being unambiguous.
+	SessionID string `json:"session_id,omitempty"`
+
+	// --- who is speaking (the reply path) ---------------------------------
+	//
+	// Until 26/07/2026 a message said which peer wrote it but never which
+	// SESSION, so a recipient could not answer the conversation that had asked.
+	// Measured that day: 0 of 289 messages received by the busiest peer carried
+	// any session field, and two sessions of one peer issued contradictory
+	// production orders to the same recipient within 20 minutes. One of them
+	// had resorted to writing its own identity in the message BODY, by hand,
+	// for want of a field.
+	//
+	// Filled automatically by `send`, never by a flag: a flag must change a
+	// default, not be required to obtain the expected behaviour.
+
+	// FromSessionID is the sender's session id (CLAUDE_CODE_SESSION_ID, which
+	// equals the session_id the hook receives — verified 26/07/2026). Empty
+	// when sent outside a session (cron, CLI, transport deposit).
+	FromSessionID string `json:"from_session_id,omitempty"`
+	// FromSession is the sender's session title, for humans and for logs. It
+	// may legitimately be empty (an untitled session is still addressable via
+	// FromSessionID) and is advisory only: never route on it alone.
+	FromSession string `json:"from_session,omitempty"`
+}
+
+// Target reports which single session this message is addressed to, and how.
+// The id wins over the title: it cannot collide, cannot be renamed, and exists
+// for every session. "*" stays a title-space broadcast.
+func (m *Message) Target() (sid, title string) {
+	return m.SessionID, m.Session
+}
+
+// IsTargeted reports whether the message is aimed at one specific session
+// (by id or by title), as opposed to peer-level consume-once or "*".
+func (m *Message) IsTargeted() bool {
+	return m.SessionID != "" || (m.Session != "" && m.Session != "*")
 }
 
 // TimestampFormat is the ISO-8601 UTC layout used for the timestamp field.
