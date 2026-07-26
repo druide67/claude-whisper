@@ -37,6 +37,7 @@ func run(argv0 string, args []string) int {
 		"init":         cmd.Init,
 		"rehome":       cmd.Rehome,
 		"check-inbox":  cmd.CheckInbox,
+		"wake-wait":    cmd.WakeWait,
 		"spool-server": cmd.SpoolServer,
 		"doctor":       cmd.Doctor,
 	}[name]
@@ -67,6 +68,10 @@ Commands:
   rehome <wrong-peer> <correct-peer> [--yes]
   doctor [--fix] [--yes] [--list-orphans]
   check-inbox            (UserPromptSubmit hook; reads event JSON on stdin)
+  wake-wait <peer-id>    (Stop hook, async+asyncRewake; blocks until mail
+                          arrives, then exits 2 so the platform wakes the
+                          model. Never consumes — delivery stays with
+                          check-inbox on the woken turn.)
   spool-server <peer-id> (SSH forced-command target)
 `)
 }
