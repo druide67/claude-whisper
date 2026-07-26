@@ -17,11 +17,65 @@ import (
 // --- harness ---------------------------------------------------------------
 
 // sandbox points WHISPER_DIR at a temp dir and returns a store.Paths for it.
+// It also clears CLAUDE_CODE_SESSION_ID: since `send` fills the sender identity
+// from the environment, the session running `go test` would otherwise stamp its
+// own id into every fixture, making the schema assertions depend on who ran the
+// suite. Tests that need an identity set one explicitly.
 func sandbox(t *testing.T) store.Paths {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("WHISPER_DIR", dir)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	return store.Paths{Root: dir}
+}
+
+// onlyMsg parses the single message pending for peer (fatal otherwise) — the
+// readable way to assert on what `send` actually wrote.
+func onlyMsg(t *testing.T, p store.Paths, peer string) *msg.Message {
+	t.Helper()
+	entries, _ := os.ReadDir(p.Inbox(peer))
+	var files []string
+	for _, e := range entries {
+		if isMsg(e.Name()) {
+			files = append(files, filepath.Join(p.Inbox(peer), e.Name()))
+		}
+	}
+	if len(files) != 1 {
+		t.Fatalf("want exactly 1 message pending for %s, got %d", peer, len(files))
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("read %s: %v", files[0], err)
+	}
+	m, err := msg.Parse(b)
+	if err != nil {
+		t.Fatalf("parse %s: %v", files[0], err)
+	}
+	return m
+}
+
+// drainInbox empties a peer's inbox without delivering (test bookkeeping only).
+func drainInbox(t *testing.T, p store.Paths, peer string) {
+	t.Helper()
+	entries, _ := os.ReadDir(p.Inbox(peer))
+	for _, e := range entries {
+		if isMsg(e.Name()) {
+			os.Remove(filepath.Join(p.Inbox(peer), e.Name()))
+		}
+	}
+}
+
+// sendCap runs Send capturing BOTH streams (stdout is swallowed, stderr
+// returned): the advisories this lot adds all live on stderr.
+func sendCap(t *testing.T, args ...string) (string, int) {
+	t.Helper()
+	var errOut string
+	var code int
+	capture(t, "", func() int {
+		errOut, code = captureStderr(t, func() int { return Send(args) })
+		return code
+	})
+	return errOut, code
 }
 
 // capture swaps os.Stdin/os.Stdout for the duration of fn, feeding stdin and
@@ -87,9 +141,21 @@ func TestSendSchemaAndDedup(t *testing.T) {
 			t.Errorf("message missing %s: %s", want, s)
 		}
 	}
-	// dedup key is from|to|hash(content), thread-independent: an identical
-	// resend within the window is refused; a different content is delivered.
-	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "hello bob"}) }) // dup of msg 1 → refused
+	// A send from outside any session carries none of the identity/routing
+	// fields: the on-disk format must stay byte-identical to the historical one
+	// for every reader of the layout (menu-bar app, editor extension).
+	for _, absent := range []string{"session", "session_id", "from_session", "from_session_id"} {
+		if strings.Contains(s, `"`+absent+`"`) {
+			t.Errorf("a plain CLI send must not add %q: %s", absent, s)
+		}
+	}
+	// The dedup key is thread-independent: an identical resend within the window
+	// is refused — and a refusal is a message that will NOT be delivered, so it
+	// exits non-zero (until 26/07/2026 it exited 0 and the sender believed it
+	// had sent: a silent loss, the exact opposite of fail-loud).
+	if _, code := capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "hello bob"}) }); code == 0 {
+		t.Error("a refused duplicate must exit non-zero")
+	}
 	if n := countInbox(p, "bob"); n != 1 {
 		t.Errorf("dedup: identical resend should be refused, got %d messages want 1", n)
 	}
@@ -1061,5 +1127,381 @@ func TestUnroutedPendingClearedOnEscalation(t *testing.T) {
 	warns, _ = filepath.Glob(filepath.Join(p.Warnings(), "unrouted-*.warn"))
 	if len(warns) != 0 {
 		t.Error("a rendered+journaled escalation must clear its unrouted sentinel too")
+	}
+}
+
+// --- who is speaking, and who is being answered -------------------------------
+
+func TestSendFillsSenderIdentity(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+
+	// Outside any session (plain CLI, cron, a script): nothing to say, so
+	// nothing is said — an invented identity would auto-route replies into a
+	// conversation that never asked.
+	if _, code := sendCap(t, "-f", "bob", "alice", "from the cli"); code != 0 {
+		t.Fatalf("cli send must succeed, got %d", code)
+	}
+	if m := onlyMsg(t, p, "alice"); m.FromSessionID != "" || m.FromSession != "" {
+		t.Errorf("no session in the environment must leave both fields absent, got %q/%q", m.FromSessionID, m.FromSession)
+	}
+	drainInbox(t, p, "alice")
+
+	// A titled session: id AND title, with no flag involved.
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessBOB01")
+	capture(t, ev("sessBOB01", "Refacto auth"), func() int { return CheckInbox(nil) }) // hook records the title
+	sendCap(t, "-f", "bob", "alice", "from a titled session")
+	m := onlyMsg(t, p, "alice")
+	if m.FromSessionID != "sessBOB01" || m.FromSession != "Refacto auth" {
+		t.Errorf("sender identity must be filled by default, got %q/%q", m.FromSessionID, m.FromSession)
+	}
+	drainInbox(t, p, "alice")
+
+	// An untitled session is still identifiable by its id — the title is absent,
+	// never guessed (titles are optional; an id always exists).
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessBOB02")
+	capture(t, ev("sessBOB02", ""), func() int { return CheckInbox(nil) })
+	sendCap(t, "-f", "bob", "alice", "from an untitled session")
+	m = onlyMsg(t, p, "alice")
+	if m.FromSessionID != "sessBOB02" || m.FromSession != "" {
+		t.Errorf("untitled session: id expected, title must stay empty, got %q/%q", m.FromSessionID, m.FromSession)
+	}
+	drainInbox(t, p, "alice")
+
+	// A malformed environment value is not an identity, and must not fail a send.
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "no")
+	if _, code := sendCap(t, "-f", "bob", "alice", "bogus env"); code != 0 {
+		t.Errorf("an invalid session id must degrade quietly, not fail the send (exit %d)", code)
+	}
+	if m := onlyMsg(t, p, "alice"); m.FromSessionID != "" {
+		t.Errorf("an invalid session id must not be written, got %q", m.FromSessionID)
+	}
+}
+
+func TestSendReplyAutoRoutesToTheAskingSession(t *testing.T) {
+	p := sandbox(t)
+	aliceProj := initPeer(t, "alice")
+	bobProj := initPeer(t, "bob")
+	initPeer(t, "carol")
+
+	// bob's session "Ask" writes to alice
+	t.Chdir(bobProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessBOB01")
+	capture(t, ev("sessBOB01", "Ask"), func() int { return CheckInbox(nil) })
+	sendCap(t, "-f", "bob", "alice", "what is the status?")
+	parent := onlyMsg(t, p, "alice")
+	if parent.FromSessionID != "sessBOB01" {
+		t.Fatalf("precondition: the question must carry its sender session, got %q", parent.FromSessionID)
+	}
+
+	// alice reads it (the hook archives it) and answers with -r
+	t.Chdir(aliceProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessALI01")
+	capture(t, ev("sessALI01", ""), func() int { return CheckInbox(nil) })
+	errOut, code := sendCap(t, "-f", "alice", "-r", parent.ID, "bob", "status is green")
+	if code != 0 {
+		t.Fatalf("reply must succeed, got %d (%s)", code, errOut)
+	}
+	reply := onlyMsg(t, p, "bob")
+	if reply.SessionID != "sessBOB01" {
+		t.Errorf("a reply must be addressed to the session that asked, got %q", reply.SessionID)
+	}
+	if reply.Session != "" {
+		t.Errorf("auto-routing must use the id, not a title that can be renamed or shared, got %q", reply.Session)
+	}
+	if reply.HopCount != 1 {
+		t.Errorf("the same parent read must still feed the hop chain, got %d", reply.HopCount)
+	}
+	if !strings.Contains(errOut, "auto-addressed") {
+		t.Errorf("auto-routing must be announced, not silent: %q", errOut)
+	}
+	drainInbox(t, p, "bob")
+
+	// An explicit -s from the operator always wins.
+	sendCap(t, "-f", "alice", "-r", parent.ID, "-s", "Ask", "bob", "explicitly targeted")
+	m := onlyMsg(t, p, "bob")
+	if m.SessionID != "" || m.Session != "Ask" {
+		t.Errorf("explicit -s must win over the auto-target, got id=%q title=%q", m.SessionID, m.Session)
+	}
+	drainInbox(t, p, "bob")
+
+	// The parent was not written by carol: its session id means nothing in
+	// carol's namespace, so it must not be copied over.
+	sendCap(t, "-f", "alice", "-r", parent.ID, "carol", "wrong namespace")
+	if m := onlyMsg(t, p, "carol"); m.SessionID != "" {
+		t.Errorf("a parent from another peer must not target this one, got %q", m.SessionID)
+	}
+}
+
+func TestSendReplyTargetingUnderUncertainty(t *testing.T) {
+	p := sandbox(t)
+	aliceProj := initPeer(t, "alice")
+	bobProj := initPeer(t, "bob")
+	carolProj := initPeer(t, "carol")
+
+	// bob: the asking session is PROVABLY gone (another session of bob is live,
+	// so the registry is authoritative and does not list the asker).
+	t.Chdir(bobProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessBOB01")
+	sendCap(t, "-f", "bob", "alice", "question from a session that then died")
+	fromBob := onlyMsg(t, p, "alice")
+	capture(t, ev("sessBOB99", "Survivor"), func() int { return CheckInbox(nil) }) // only the survivor heartbeats
+
+	// carol: nothing is known about its sessions (the case of a transport peer,
+	// whose sessions live on the remote host).
+	t.Chdir(carolProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessCAR01")
+	sendCap(t, "-f", "carol", "alice", "question from an unknown session")
+	fromCarol := onlyMsg2(t, p, "alice", fromBob.ID)
+
+	t.Chdir(aliceProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessALI01")
+	errOut, _ := sendCap(t, "-f", "alice", "-r", fromBob.ID, "bob", "answer to a dead session")
+	if m := onlyMsg(t, p, "bob"); m.SessionID != "" {
+		t.Errorf("a session proven gone must not be targeted (that would turn an immediate delivery into an 8h wait), got %q", m.SessionID)
+	}
+	if !strings.Contains(errOut, "no longer live") {
+		t.Errorf("the downgrade to peer-level must be said out loud: %q", errOut)
+	}
+	sendCap(t, "-f", "alice", "-r", fromCarol.ID, "carol", "answer to an unknown session")
+	if m := onlyMsg(t, p, "carol"); m.SessionID != "sessCAR01" {
+		t.Errorf("no evidence is not proof of death — target anyway (escalation is the backstop), got %q", m.SessionID)
+	}
+}
+
+// onlyMsg2 parses the single message pending for peer OTHER than excludeID.
+func onlyMsg2(t *testing.T, p store.Paths, peer, excludeID string) *msg.Message {
+	t.Helper()
+	entries, _ := os.ReadDir(p.Inbox(peer))
+	var found *msg.Message
+	for _, e := range entries {
+		if !isMsg(e.Name()) || strings.HasPrefix(e.Name(), excludeID) {
+			continue
+		}
+		b, _ := os.ReadFile(filepath.Join(p.Inbox(peer), e.Name()))
+		m, err := msg.Parse(b)
+		if err != nil {
+			t.Fatalf("parse %s: %v", e.Name(), err)
+		}
+		if found != nil {
+			t.Fatalf("want exactly 1 message besides %s", excludeID)
+		}
+		found = m
+	}
+	if found == nil {
+		t.Fatalf("no message besides %s pending for %s", excludeID, peer)
+	}
+	return found
+}
+
+// --- dedup ledger v2 ----------------------------------------------------------
+
+func TestSendDedupCoversRoutingAndRefusesLoudly(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	initPeer(t, "bob")
+
+	// Same text aimed at two DIFFERENT sessions of one peer: two distinct
+	// messages. The v1 key ignored the routing, so the second was silently
+	// dropped — observed live 26/07/2026.
+	if _, code := sendCap(t, "-f", "alice", "-s", "One", "bob", "deploy now"); code != 0 {
+		t.Fatalf("first targeted send must succeed, got %d", code)
+	}
+	if _, code := sendCap(t, "-f", "alice", "-s", "Two", "bob", "deploy now"); code != 0 {
+		t.Fatalf("a different session target is not a duplicate, got exit %d", code)
+	}
+	if n := countInbox(p, "bob"); n != 2 {
+		t.Fatalf("both targeted sends must be queued, got %d", n)
+	}
+
+	// Same text, same target, inside the window → refused, and loudly.
+	errOut, code := sendCap(t, "-f", "alice", "-s", "Two", "bob", "deploy now")
+	if code == 0 {
+		t.Error("a refused duplicate must exit non-zero: the caller has to know nothing was queued")
+	}
+	if !strings.Contains(errOut, "REFUSED") {
+		t.Errorf("the refusal must be explicit on stderr, got %q", errOut)
+	}
+	if n := countInbox(p, "bob"); n != 2 {
+		t.Errorf("a refused send must queue nothing, got %d", n)
+	}
+	sentinel := filepath.Join(p.Warnings(), "send-duplicate-alice-bob.warn")
+	b, err := os.ReadFile(sentinel)
+	if err != nil {
+		t.Fatalf("a refused duplicate must leave a sentinel: %v", err)
+	}
+	if !strings.Contains(string(b), `"to":"bob"`) || !strings.Contains(string(b), "title:Two") {
+		t.Errorf("the sentinel must name the pair and the routing target: %s", b)
+	}
+
+	// Priority is part of the key: escalating the same text is a new message.
+	if _, code := sendCap(t, "-f", "alice", "-s", "Two", "-p", "urgent", "bob", "deploy now"); code != 0 {
+		t.Errorf("an urgent re-send of the same text must not be swallowed, got %d", code)
+	}
+	// …and an accepted send on the pair resolves the refusal condition.
+	if fileExists(sentinel) {
+		t.Error("an accepted send must clear the send-duplicate sentinel")
+	}
+	// So is the parent: two answers with the same words to two questions.
+	if _, code := sendCap(t, "-f", "alice", "-s", "Two", "-r", "msg-1-aa", "bob", "deploy now"); code != 0 {
+		t.Errorf("a different parent is not a duplicate, got %d", code)
+	}
+}
+
+// --- ambiguous target advisory ------------------------------------------------
+
+func TestSendWarnsWhenTheRecipientRunsSeveralSessions(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	bobProj := initPeer(t, "bob")
+	carolProj := initPeer(t, "carol")
+
+	t.Chdir(bobProj)
+	capture(t, ev("sessBOB01", "Refacto"), func() int { return CheckInbox(nil) })
+	capture(t, ev("sessBOB02", ""), func() int { return CheckInbox(nil) })
+
+	errOut, code := sendCap(t, "-f", "alice", "bob", "who reads this?")
+	if code != 0 {
+		t.Fatalf("the advisory must not block the send, got %d", code)
+	}
+	if n := countInbox(p, "bob"); n != 1 {
+		t.Fatalf("the message must still be delivered, got %d", n)
+	}
+	for _, want := range []string{"2 live sessions", `"Refacto"`, "-s", "untitled"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("the ambiguity advisory must mention %q, got %q", want, errOut)
+		}
+	}
+
+	// One live session is not ambiguous: no noise.
+	t.Chdir(carolProj)
+	capture(t, ev("sessCAR01", "Solo"), func() int { return CheckInbox(nil) })
+	errOut, _ = sendCap(t, "-f", "alice", "carol", "single reader")
+	if strings.Contains(errOut, "live sessions") {
+		t.Errorf("a single-session peer must not trigger the advisory, got %q", errOut)
+	}
+}
+
+// --- broadcast ----------------------------------------------------------------
+
+func TestBroadcastPartialIsLoudNotCountedAsSent(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	initPeer(t, "bob")
+	initPeer(t, "carol")
+
+	// bob already received this exact text: its leg of the broadcast is refused.
+	if _, code := sendCap(t, "-f", "alice", "bob", "all hands"); code != 0 {
+		t.Fatalf("precondition send failed: %d", code)
+	}
+	var out string
+	var code int
+	out, _ = capture(t, "", func() int {
+		_, code = captureStderr(t, func() int { return Broadcast([]string{"-f", "alice", "all hands"}) })
+		return code
+	})
+	if code == 0 {
+		t.Error("a partial broadcast must exit non-zero — a refusal used to be counted as a success")
+	}
+	if !strings.Contains(out, "1 peer(s), 1 NOT reached") {
+		t.Errorf("the count must exclude refusals and name them, got %q", out)
+	}
+	if countInbox(p, "bob") != 1 || countInbox(p, "carol") != 1 {
+		t.Errorf("bob must stay at 1 (refused) and carol receive 1, got %d/%d", countInbox(p, "bob"), countInbox(p, "carol"))
+	}
+}
+
+func TestBroadcastDoesNotDropSessionFlags(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	initPeer(t, "bob")
+	initPeer(t, "carol")
+
+	// A single-session title cannot be broadcast — it used to be parsed and then
+	// silently dropped, so the sender believed it had targeted a conversation.
+	errOut, code := captureStderr(t, func() int {
+		return Broadcast([]string{"-f", "alice", "-s", "Refacto", "targeted broadcast"})
+	})
+	if code != 1 {
+		t.Errorf("-s <title> on a broadcast must be refused, got %d", code)
+	}
+	if !strings.Contains(errOut, "-s '*'") {
+		t.Errorf("the refusal must point at the working alternatives, got %q", errOut)
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("a refused broadcast must send nothing")
+	}
+	// -r likewise: a hop chain follows one conversation.
+	if _, code := captureStderr(t, func() int {
+		return Broadcast([]string{"-f", "alice", "-r", "msg-1-aa", "x"})
+	}); code != 1 {
+		t.Errorf("-r on a broadcast must be refused, got %d", code)
+	}
+	// '*' is the one session target that composes with a broadcast, and it must
+	// reach every peer WITH the target intact.
+	if _, code := capture(t, "", func() int {
+		return Broadcast([]string{"-f", "alice", "-s", "*", "every session please"})
+	}); code != 0 {
+		t.Fatalf("broadcast -s '*' must succeed, got %d", code)
+	}
+	for _, peer := range []string{"bob", "carol"} {
+		if !inboxContains(t, p, peer, `"session":"*"`) {
+			t.Errorf("broadcast -s '*' must keep the target for %s", peer)
+		}
+	}
+}
+
+// --- spool deposit: the identity fields arrive from the network ---------------
+
+func TestSpoolDepositSenderIdentityValidation(t *testing.T) {
+	p := sandbox(t)
+	bobProj := initPeer(t, "bob")
+	initPeer(t, "remote-agent")
+
+	for name, payload := range map[string]string{
+		"short from_session_id":     `{"id":"msg-1-aa","from":"remote-agent","to":"bob","content":"x","from_session_id":"no"}`,
+		"traversal in session_id":   `{"id":"msg-1-ab","from":"remote-agent","to":"bob","content":"x","session_id":"../../etc"}`,
+		"control chars in title":    `{"id":"msg-1-ac","from":"remote-agent","to":"bob","content":"x","from_session":"evil\ntitle"}`,
+		"reserved token as a title": `{"id":"msg-1-ad","from":"remote-agent","to":"bob","content":"x","from_session":"*"}`,
+	} {
+		if _, code := spoolDep(t, "remote-agent", payload); code != 1 {
+			t.Errorf("%s must be refused at deposit", name)
+		}
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Fatal("no refused deposit may be written")
+	}
+
+	// Well-formed identity fields are accepted and survive verbatim, with a
+	// routing advisory for a session id nobody here carries.
+	out, code := spoolDep(t, "remote-agent",
+		`{"id":"msg-2-bb","from":"remote-agent","to":"bob","content":"x","session_id":"sessBOB01","from_session_id":"sessREM01","from_session":"Remote work"}`)
+	if code != 0 || !strings.Contains(out, "deposited") {
+		t.Fatalf("valid identity fields must be accepted, got code=%d %q", code, out)
+	}
+	if !strings.Contains(out, "warning") || !strings.Contains(out, "session_id") {
+		t.Errorf("an unknown session_id target must be advised, got %q", out)
+	}
+	b, err := os.ReadFile(filepath.Join(p.Inbox("bob"), "msg-2-bb.json"))
+	if err != nil {
+		t.Fatalf("deposited message unreadable: %v", err)
+	}
+	m, err := msg.Parse(b)
+	if err != nil {
+		t.Fatalf("deposited message must stay parseable: %v", err)
+	}
+	if m.SessionID != "sessBOB01" || m.FromSessionID != "sessREM01" || m.FromSession != "Remote work" {
+		t.Errorf("identity fields must survive the deposit: %+v", m)
+	}
+
+	// Once that session is live here, the advisory goes away (the target is real).
+	t.Chdir(bobProj)
+	capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) })
+	out, code = spoolDep(t, "remote-agent",
+		`{"id":"msg-3-cc","from":"remote-agent","to":"bob","content":"y","session_id":"sessBOB01"}`)
+	if code != 0 || strings.Contains(out, "warning") {
+		t.Errorf("a live session id target must not be flagged, got code=%d %q", code, out)
 	}
 }

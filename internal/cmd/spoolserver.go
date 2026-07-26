@@ -163,6 +163,33 @@ func spoolDeposit(p store.Paths, peer string) int {
 			return errf(1, "spool-server: invalid session target: %v", err)
 		}
 	}
+	// Same treatment for the fields added 26/07/2026, for the same reason: they
+	// arrive from the network. What CAN be enforced here is only their shape —
+	// and that is enough:
+	//
+	//   - session_id targets a session of the RECIPIENT. Forging one buys no
+	//     privilege (a registered peer may already write to that inbox, and a
+	//     session only ever claims its own mail); the worst case is a message
+	//     that waits and escalates loudly, which a crafted title can already do.
+	//     Its shape matters because it is compared against session ids that are
+	//     used as path components.
+	//   - from_session_id names a session of the DEPOSITING peer, in that peer's
+	//     own namespace: a forged value can only misroute the replies that come
+	//     back to it. Not verifiable from here, deliberately not trusted for
+	//     anything but auto-addressing a reply to its own sender.
+	//   - from_session is rendered in a banner an LLM reads, so it must obey the
+	//     title grammar (a newline is an injection vector, not a name).
+	if parsed.SessionID != "" && !peerid.ValidSession(parsed.SessionID) {
+		return errf(1, "spool-server: invalid session_id target — refused")
+	}
+	if parsed.FromSessionID != "" && !peerid.ValidSession(parsed.FromSessionID) {
+		return errf(1, "spool-server: invalid from_session_id — refused")
+	}
+	if parsed.FromSession != "" {
+		if err := peerid.ValidateTitle(peerid.NormalizeTitle(parsed.FromSession)); err != nil {
+			return errf(1, "spool-server: invalid from_session: %v", err)
+		}
+	}
 
 	// Uniqueness across the WHOLE message lifecycle, not just the inbox: an id
 	// in run/claims/** or run/processing/ is being delivered right now, and an
@@ -191,13 +218,26 @@ func spoolDeposit(p store.Paths, peer string) int {
 	warn.Clear(p, "spool-inbox-full", m.To)
 	fmt.Printf("deposited %s\n", m.ID)
 	// Routing advisory in the response (the registry lives on THIS side): a
-	// remote sender has no other way to learn its -s target answers to nobody.
-	if parsed.Session != "" && parsed.Session != peerid.Broadcast {
+	// remote sender has no other way to learn its target answers to nobody.
+	// The id wins over the title, exactly as delivery resolves it.
+	if parsed.SessionID != "" || (parsed.Session != "" && parsed.Session != peerid.Broadcast) {
 		ms := multi.Load(p.MultiState(m.To))
+		now := time.Now().Unix()
 		grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
-		if !ms.AnyLiveTitled(peerid.NormalizeTitle(parsed.Session), time.Now().Unix(), grace) {
+		hours := int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800)) / 3600
+		title := peerid.NormalizeTitle(parsed.Session)
+		switch {
+		case parsed.SessionID != "":
+			// An id target comes from a reply auto-addressed to whichever
+			// session wrote to the remote peer: telling it that conversation is
+			// gone is worth far more than the (nil) secret that an id the sender
+			// already holds is known here.
+			if !ms.Live(parsed.SessionID, now, grace) {
+				fmt.Printf("warning: no live session of %s carries the targeted session_id — message will wait, escalated after %dh\n", m.To, hours)
+			}
+		case !ms.AnyLiveTitled(title, now, grace):
 			fmt.Printf("warning: no live session of %s is titled %q — message will wait, escalated after %dh\n",
-				m.To, truncRunes(peerid.NormalizeTitle(parsed.Session), 64), int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800))/3600)
+				m.To, truncRunes(title, 64), hours)
 		}
 	}
 	return 0
