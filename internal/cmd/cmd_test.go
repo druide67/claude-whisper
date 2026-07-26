@@ -1472,6 +1472,9 @@ func TestSendReplyAutoRoutesToTheAskingSession(t *testing.T) {
 	aliceProj := initPeer(t, "alice")
 	bobProj := initPeer(t, "bob")
 	initPeer(t, "carol")
+	// The asking session is RUNNING: auto-targeting requires a live process, not
+	// just a heartbeat (see TestSendReplyRefusesToTargetAClosedWindow).
+	fakeRegistry(t, "sessBOB01")
 
 	// bob's session "Ask" writes to alice
 	t.Chdir(bobProj)
@@ -1528,6 +1531,9 @@ func TestSendReplyTargetingUnderUncertainty(t *testing.T) {
 	bobProj := initPeer(t, "bob")
 	carolProj := initPeer(t, "carol")
 
+	// The survivor is the only process the native registry knows about.
+	fakeRegistry(t, "sessBOB99")
+
 	// bob: the asking session is PROVABLY gone (another session of bob is live,
 	// so the registry is authoritative and does not list the asker).
 	t.Chdir(bobProj)
@@ -1549,12 +1555,12 @@ func TestSendReplyTargetingUnderUncertainty(t *testing.T) {
 	if m := onlyMsg(t, p, "bob"); m.SessionID != "" {
 		t.Errorf("a session proven gone must not be targeted (that would turn an immediate delivery into an 8h wait), got %q", m.SessionID)
 	}
-	if !strings.Contains(errOut, "no longer live") {
+	if !strings.Contains(errOut, "no longer running") {
 		t.Errorf("the downgrade to peer-level must be said out loud: %q", errOut)
 	}
 	sendCap(t, "-f", "alice", "-r", fromCarol.ID, "carol", "answer to an unknown session")
 	if m := onlyMsg(t, p, "carol"); m.SessionID != "sessCAR01" {
-		t.Errorf("no evidence is not proof of death — target anyway (escalation is the backstop), got %q", m.SessionID)
+		t.Errorf("a peer whose sessions are not observable here (transport) keeps its target — no local evidence can ever exist, and only the remote can adjudicate; got %q", m.SessionID)
 	}
 }
 
@@ -1644,6 +1650,9 @@ func TestSendWarnsWhenTheRecipientRunsSeveralSessions(t *testing.T) {
 	initPeer(t, "alice")
 	bobProj := initPeer(t, "bob")
 	carolProj := initPeer(t, "carol")
+	// Both of bob's conversations are open, and carol's single one too: the
+	// advisory counts windows that can still consume, not heartbeats.
+	fakeRegistry(t, "sessBOB01", "sessBOB02", "sessCAR01")
 
 	t.Chdir(bobProj)
 	capture(t, ev("sessBOB01", "Refacto"), func() int { return CheckInbox(nil) })

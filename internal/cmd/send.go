@@ -135,7 +135,23 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 		sessionID: sessionID, session: o.session,
 		replyTo: o.replyTo, priority: prio, fromSessionID: fromSID,
 	}
-	if !dedupOK(p, key, now) {
+	// Both gates are CHECKED before either records anything, and the dedup
+	// ledger is written only once the message is on disk.
+	//
+	// Until the review of 27/07/2026 the ledger entry was written first: a send
+	// the circuit breaker then refused (nothing queued) still occupied a slot,
+	// so the operator who raised the limit and re-sent the identical text inside
+	// the 30 s window was told "identical message already sent […] nothing was
+	// queued" about a message that had never been sent — reproduced with
+	// WHISPER_PAIR_HARD=1. The ledger must only ever remember messages that
+	// really reached an inbox.
+	//
+	// The ledger lock is held across the breaker and the inbox write, so
+	// check-then-record stays atomic against a concurrent twin. Lock order is
+	// always recent-sends → pair-ledger; nothing takes them the other way round.
+	dedup, ok := dedupGate(p, key, now)
+	defer dedup.close()
+	if !ok {
 		return 1 // duplicate inside the window: nothing queued — say so loudly
 	}
 
@@ -164,6 +180,7 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 	if err := store.AtomicWrite(filepath.Join(p.Inbox(to), id+".json"), b); err != nil {
 		return errf(1, "Error: write message: %v", err)
 	}
+	dedup.commit() // queued for real: only now may it block an identical retry
 
 	info := ""
 	if o.thread != "" {
@@ -284,11 +301,21 @@ func senderIdentity(p store.Paths, from string) (sid, title string) {
 //   - the parent must come from the peer we are answering (parent.From == to),
 //     otherwise the id belongs to another peer's session namespace;
 //   - the id must be well-formed;
-//   - it must not be a session we can PROVE is gone. Auto-targeting is a
-//     DEFAULT, and a default must never turn an immediate delivery into an 8 h
-//     wait-then-escalate. "No evidence" is not proof: a transport peer's
-//     sessions live on the remote host, so an empty local registry means
-//     unknown, and we target anyway (escalation remains the backstop).
+//   - the asking session must still be RUNNING — heartbeat inside grace AND a
+//     live process (see provenRunning). Auto-targeting is a DEFAULT nobody
+//     asked for, and a default must never turn an immediate delivery into an
+//     8 h wait-then-escalate: a message addressed to a conversation whose
+//     window is closed is invisible until WHISPER_ROUTE_TIMEOUT, then handed to
+//     the next session as metadata only. Judging that on the heartbeat alone
+//     (36 h) proved nothing — review of 27/07/2026, reproduced: a reply sent 3 h
+//     after the human closed the asking window was addressed to it anyway.
+//   - "no evidence" is still not proof of death, and it comes in two shapes:
+//     a peer whose sessions are not observable here at all (empty local
+//     registry — a transport peer's conversations live on the remote host, and
+//     only the remote can adjudicate) is targeted as before; a machine where
+//     the native session registry cannot be read falls back to the heartbeat,
+//     because silently disabling auto-routing on such a surface would recreate
+//     the mis-addressing this whole path exists to fix.
 func autoReplyTarget(p store.Paths, parent *msg.Message, to string) string {
 	if parent == nil || parent.From != to || !peerid.ValidSession(parent.FromSessionID) {
 		return ""
@@ -296,9 +323,15 @@ func autoReplyTarget(p store.Paths, parent *msg.Message, to string) string {
 	sid := parent.FromSessionID
 	ms := multi.Load(p.MultiState(to))
 	if len(ms.Sessions) > 0 {
+		now := time.Now().Unix()
 		grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
-		if !ms.Live(sid, time.Now().Unix(), grace) {
-			fmt.Fprintf(os.Stderr, "⚠️  whisper send: the session that sent %s is no longer live at %q — this reply goes peer-level (whoever prompts first reads it).\n", parent.ID, to)
+		alive, known := provenRunning(ms, now, grace)
+		running := ms.Live(sid, now, grace) // no registry: the heartbeat is all we have
+		if known {
+			running = alive[sid]
+		}
+		if !running {
+			fmt.Fprintf(os.Stderr, "⚠️  whisper send: the session that sent %s is no longer running at %q — this reply goes peer-level (whoever prompts first reads it).\n", parent.ID, to)
 			return ""
 		}
 	}
@@ -306,19 +339,61 @@ func autoReplyTarget(p store.Paths, parent *msg.Message, to string) string {
 	return sid
 }
 
+// provenRunning answers, for ONE peer, which of its recently-heartbeated
+// sessions still own a live Claude Code process.
+//
+// The heartbeat alone (WHISPER_SESSION_GRACE, 36 h by default) says "this
+// conversation prompted recently", never "its window is still open". Measured
+// on the live bus 26/07/2026: 5 of the 14 peers carried a session inside grace
+// whose process was gone, the oldest by 28 h. The wake watcher already refuses
+// to count those (runningSessionCount, wakewait.go); send used to count them,
+// which is how a reply got addressed to a closed window and how the ambiguity
+// advisory fired on peers running a single conversation.
+//
+// known=false means "cannot tell", never "nothing is running": the native
+// registry (runningSessions, wakewait.go) returns an empty map both when it is
+// unreadable and when no Claude Code process exists. Callers fall back to
+// heartbeats there — the alternative, treating silence as death, would kill
+// auto-routing outright on any surface that does not write that registry.
+//
+// The watcher tests that trust differently (it checks that the registry lists
+// its OWN session): it always runs inside a session, whereas `send` is just as
+// often a plain shell, a script or a cron with no session of its own to look
+// for. Same evidence, two honest ways of asking whether it applies.
+func provenRunning(ms *multi.State, now, grace int64) (alive map[string]bool, known bool) {
+	running := runningSessions()
+	if len(running) == 0 {
+		return nil, false
+	}
+	alive = make(map[string]bool, len(running))
+	for sid, e := range ms.Sessions {
+		if now-e.LastSeen <= grace && running[sid] > 0 {
+			alive[sid] = true
+		}
+	}
+	return alive, true
+}
+
 // --- send-time advisories ---------------------------------------------------
 
-// adviseSessionTarget warns (stderr, never blocks) when no live session of the
-// recipient currently carries the targeted title — a typo means 8h of silence
-// before escalation, so surface it at send time. The registry is advisory only.
+// adviseSessionTarget warns (stderr, never blocks) when no running session of
+// the recipient currently carries the targeted title — a typo means 8h of
+// silence before escalation, so surface it at send time. The registry is
+// advisory only.
+//
+// "Running", not "heartbeated": a title carried only by a window that was
+// closed this morning is exactly the case that waits 8 h and then escalates to
+// metadata only, and it is the case the heartbeat-only test used to hide.
 func adviseSessionTarget(p store.Paths, to, title string) {
 	ms := multi.Load(p.MultiState(to))
 	now := time.Now().Unix()
 	grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
-	if ms.AnyLiveTitled(title, now, grace) {
-		return
+	_, titles, anonymous := liveSessions(ms, now, grace)
+	for _, t := range titles {
+		if t == title {
+			return
+		}
 	}
-	titles, anonymous := ms.LiveTitles(now, grace)
 	fmt.Fprintf(os.Stderr, "⚠️  whisper send: no live session of %q is titled %q — the message will wait (escalated after %dh).\n",
 		to, title, int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800))/3600)
 	if len(titles) > 0 {
@@ -357,20 +432,39 @@ func adviseAmbiguousTarget(p store.Paths, to string) {
 	fmt.Fprintln(os.Stderr, "    Or -s '*' to reach every live session.")
 }
 
-// liveSessions summarizes a peer's addressable sessions: how many heartbeated
-// within grace, the distinct titles among them (sorted — the map order must not
-// leak into advisory output), and how many are untitled.
+// liveSessions summarizes a peer's addressable sessions: how many can still
+// consume a message, the distinct titles among them (sorted — the map order
+// must not leak into advisory output), and how many are untitled.
+//
+// "Can still consume" = heartbeat inside grace AND, when the native registry
+// can tell, a live process (provenRunning). Counting heartbeats alone made the
+// ambiguity advisory fire on 5 of the 14 peers of the measured bus (26/07/2026)
+// for windows closed hours earlier — and an advisory that cries wolf is an
+// advisory nobody follows, which leaves the mis-addressing it was written to
+// prevent completely unguarded.
 //
 // The count is computed here rather than derived from LiveTitles: that helper
 // de-duplicates titles, while two sessions sharing one title are still TWO
 // candidate consumers.
 func liveSessions(ms *multi.State, now, grace int64) (live int, titles []string, anonymous int) {
-	for _, e := range ms.Sessions {
-		if now-e.LastSeen <= grace {
-			live++
+	alive, known := provenRunning(ms, now, grace)
+	seen := map[string]bool{}
+	for sid, e := range ms.Sessions {
+		if now-e.LastSeen > grace {
+			continue
+		}
+		if known && !alive[sid] {
+			continue // heartbeat inside grace, but its window is closed
+		}
+		live++
+		switch {
+		case e.Title == "":
+			anonymous++
+		case !seen[e.Title]:
+			seen[e.Title] = true
+			titles = append(titles, e.Title)
 		}
 	}
-	titles, anonymous = ms.LiveTitles(now, grace)
 	sort.Strings(titles)
 	return live, titles, anonymous
 }
@@ -431,18 +525,42 @@ func (k sendKey) ledgerKey() string {
 	return k.from + "|" + k.to + "|" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// dedupOK reports whether this send may proceed, and records it. A duplicate is
-// REFUSED — and a refusal is a message that will not be delivered, so it is
-// fail-loud on both channels: the caller exits non-zero and a sentinel lands in
-// state/warnings/ (until 26/07/2026 it printed a warning and returned 0, so the
-// sender believed it had sent). A corrupt ledger is surfaced and reset (this
-// send isn't deduped but the operator is told).
-func dedupOK(p store.Paths, k sendKey, now time.Time) bool {
+// dedupTicket is a reservation on the dedup ledger: the check has passed, the
+// ledger lock is held, and the entry is written only if commit() is called —
+// which the caller does once the message is actually in an inbox. close()
+// always runs (defer), commit() only on the happy path.
+type dedupTicket struct {
+	release func()
+	record  func()
+}
+
+func (d dedupTicket) commit() {
+	if d.record != nil {
+		d.record()
+	}
+}
+
+func (d dedupTicket) close() {
+	if d.release != nil {
+		d.release()
+	}
+}
+
+// dedupGate reports whether this send may proceed, and hands back the ticket
+// that will record it. A duplicate is REFUSED — and a refusal is a message that
+// will not be delivered, so it is fail-loud on both channels: the caller exits
+// non-zero and a sentinel lands in state/warnings/ (until 26/07/2026 it printed
+// a warning and returned 0, so the sender believed it had sent). A corrupt
+// ledger is surfaced and reset (this send isn't deduped but the operator is
+// told).
+func dedupGate(p store.Paths, k sendKey, now time.Time) (dedupTicket, bool) {
+	t := dedupTicket{}
 	// Hold the ledger lock across read-modify-write: without it, concurrent
 	// sends lost-update the ledger and dedup silently breaks (audit: 60
-	// concurrent sends → 1 entry survived).
+	// concurrent sends → 1 entry survived). Here the write happens in commit(),
+	// so the lock is held by the ticket until the caller closes it.
 	if release, err := store.Lock(p.RecentSends()); err == nil {
-		defer release()
+		t.release = release
 	}
 	window := dupWindow()
 	key := k.ledgerKey()
@@ -473,23 +591,25 @@ func dedupOK(p store.Paths, k sendKey, now time.Time) bool {
 				})
 				fmt.Fprintf(os.Stderr, "Error: whisper send: identical message already sent to %q within %ds — REFUSED, nothing was queued.\n", k.to, window)
 				fmt.Fprintf(os.Stderr, "       Vary the message or retry after the window. A different session target (-s), parent (-r) or priority (-p) is no longer counted as a duplicate.\n")
-				return false
+				return t, false
 			}
 		}
 	}
 
-	// append + prune
-	kept := l.Entries[:0]
-	for _, e := range l.Entries {
-		if e.TS > nowTS-window {
-			kept = append(kept, e)
+	t.record = func() {
+		// append + prune
+		kept := l.Entries[:0]
+		for _, e := range l.Entries {
+			if e.TS > nowTS-window {
+				kept = append(kept, e)
+			}
 		}
+		kept = append(kept, ledgerEntry{TS: nowTS, Key: key})
+		_ = store.AtomicWriteJSON(p.RecentSends(), ledger{Entries: kept})
+		// A send that really went out on this pair resolves the refusal condition.
+		warn.Clear(p, "send-duplicate", k.from+"-"+k.to)
 	}
-	kept = append(kept, ledgerEntry{TS: nowTS, Key: key})
-	_ = store.AtomicWriteJSON(p.RecentSends(), ledger{Entries: kept})
-	// An accepted send on this pair resolves the refusal condition.
-	warn.Clear(p, "send-duplicate", k.from+"-"+k.to)
-	return true
+	return t, true
 }
 
 // routeLabel describes a send's routing target for sentinels/logs (never the
