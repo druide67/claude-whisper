@@ -53,6 +53,13 @@ func Wake(args []string) int {
 func wakeOn(p store.Paths) int {
 	off := wakeOffPath(p)
 	if !fileExists(off) {
+		// Same honesty as wakeStatus: no kill switch is not the same as armed,
+		// and unverifiable (custom WHISPER_DIR) is not the same as absent.
+		if h := hookState(p, "Stop", "wake-wait"); h.state != hookPresent && h.state != hookSkipped {
+			fmt.Println("Nothing to re-arm: no Stop hook runs `whisper wake-wait`.")
+			fmt.Println("  install it with: whisper init <peer-id> --wake")
+			return 0
+		}
 		fmt.Println("Autonomous wake is already armed.")
 		return 0
 	}
@@ -125,6 +132,27 @@ func wakeStatus(p store.Paths) int {
 			fmt.Printf("  %s\n", strings.TrimSpace(string(b)))
 		}
 		fmt.Printf("  marker: %s — remove it (or whisper wake on) to re-arm\n", off)
+	} else if h := hookState(p, "Stop", "wake-wait"); h.state == hookSkipped {
+		// A custom WHISPER_DIR means the user-scope settings.json says nothing
+		// about this bus: unverifiable, which is not the same as absent. Same
+		// rule as everywhere else in this codebase — never turn an ignorance
+		// into a claim, in either direction.
+		fmt.Println("Autonomous wake: ARMED (hook not verifiable for a custom WHISPER_DIR)")
+	} else if h.state != hookPresent {
+		// The kill switch being absent proves nothing: without the Stop hook,
+		// no watcher is ever started and the whole mechanism is inert. Saying
+		// ARMED here is the same lie doctor exists to catch, and init.go
+		// already refuses to make it — a mechanism reported healthy while
+		// silently doing nothing is how one dies unnoticed.
+		fmt.Println("Autonomous wake: NOT INSTALLED")
+		fmt.Println("  no Stop hook runs `whisper wake-wait` — nothing will ever arm")
+		fmt.Println("  install it with: whisper init <peer-id> --wake")
+	} else if !h.asyncRewake {
+		fmt.Println("Autonomous wake: INSTALLED BUT INERT")
+		fmt.Printf("  the Stop hook lacks asyncRewake, so exit 2 wakes nobody: %s\n", h.command)
+	} else if !h.binaryOK {
+		fmt.Println("Autonomous wake: BROKEN")
+		fmt.Printf("  the hook points at a binary that is not there: %s\n", h.binary)
 	} else {
 		fmt.Println("Autonomous wake: ARMED")
 	}
