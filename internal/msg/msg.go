@@ -55,6 +55,22 @@ type Message struct {
 	// may legitimately be empty (an untitled session is still addressable via
 	// FromSessionID) and is advisory only: never route on it alone.
 	FromSession string `json:"from_session,omitempty"`
+
+	// ReturnedBy lists the sessions that were given this message and HANDED IT
+	// BACK — `whisper return`, for mail that is obviously meant for another
+	// conversation of the same project. They are never offered it again.
+	//
+	// Excluding the returner is the whole point: without it the most active
+	// session of the peer simply takes the message back at its next prompt, in
+	// a loop, while the conversation it was written for never sees it. And once
+	// every session that could consume has returned it, the message is for
+	// nobody — a human decides, rather than it circling forever (a `returned-
+	// unclaimed` sentinel says so). Both rules come from a peer that lived the
+	// 26/07/2026 mis-delivery.
+	//
+	// Append-only, and never a delivery AUTHORITY: it can only ever narrow the
+	// set of sessions offered a message, never widen it.
+	ReturnedBy []string `json:"returned_by,omitempty"`
 }
 
 // Target reports which single session this message is addressed to, and how.

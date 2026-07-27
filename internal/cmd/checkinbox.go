@@ -327,7 +327,7 @@ func CheckInbox(args []string) int {
 	if count == 0 {
 		return 0
 	}
-	fmt.Print(renderOutput(context.String(), count, pending))
+	fmt.Print(renderOutput(context.String(), count, pending, rc.hasSiblings()))
 	// The escalation banners are now rendered AND journaled — the loud delivery
 	// happened, so the unrouted condition is resolved. The sentinel written in
 	// escalateClaim only outlives a crash between the claim and this point
@@ -369,6 +369,20 @@ func journal(p store.Paths, fields map[string]any) {
 // denies.
 func route(rc *runCtx, f string, m *msg.Message) action {
 	sid, title := m.Target()
+	// Handed back by THIS session (`whisper return`): never offer it again,
+	// whatever it is addressed to. Putting a returned message back for everyone
+	// means the most active session takes it again at its next prompt, in a
+	// loop, while the conversation it was written for never sees it.
+	//
+	// A '*' broadcast is exempt: it is addressed to every session, so there is
+	// nobody to hand it back to (`return` refuses one), and skipping it here
+	// would strand it — archival waits for every live session to have seen it.
+	if title != peerid.Broadcast && rc.sid != "" && returnedBy(m, rc.sid) {
+		if rc.consume {
+			flagUnclaimedReturn(rc.p, rc.ms, rc.peer, rc.sid, f, m)
+		}
+		return actSkip
+	}
 	switch {
 	case sid != "":
 		return routeByID(rc, f, m, sid)
@@ -424,6 +438,19 @@ func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
 		})
 	}
 	return actSkip
+}
+
+// returnedBy reports whether sid already handed this message back. The list is
+// advisory in one direction only: it can narrow the set of sessions offered a
+// message, never widen it, so a crafted or corrupt returned_by can at worst
+// make a message wait and raise its sentinel — never mis-deliver it.
+func returnedBy(m *msg.Message, sid string) bool {
+	for _, s := range m.ReturnedBy {
+		if s == sid {
+			return true
+		}
+	}
+	return false
 }
 
 // autoTargeted reports whether a message's session address was chosen BY THE
@@ -516,11 +543,49 @@ func routeByTitle(rc *runCtx, f string, m *msg.Message, target string) action {
 func (rc *runCtx) runningTargets() (map[string]bool, bool) {
 	if !rc.runningSet {
 		rc.runningSet = true
-		if alive, known := provenRunning(rc.ms, rc.now, rc.grace); known && rc.sid != "" && alive[rc.sid] {
-			rc.running, rc.runningOK = alive, true
-		}
+		rc.running, rc.runningOK = consumableSet(rc.ms, rc.now, rc.grace, rc.sid)
 	}
 	return rc.running, rc.runningOK
+}
+
+// consumableSet is runningTargets' evidence rule, callable without a runCtx
+// (`whisper return` needs the same answer): the sessions of one peer that own a
+// live process, or (nil, false) when the native registry cannot prove it covers
+// this surface — it proves that by knowing about `self`.
+func consumableSet(ms *multi.State, now, grace int64, self string) (map[string]bool, bool) {
+	alive, known := provenRunning(ms, now, grace)
+	if !known || self == "" || !alive[self] {
+		return nil, false
+	}
+	return alive, true
+}
+
+// consumableSessions lists the sessions of a peer that could still take a
+// message — the process-backed set when the registry can tell, the heartbeated
+// ones otherwise. `self` is always included: whoever asks is running, by
+// definition, even before its first heartbeat.
+func consumableSessions(ms *multi.State, now, grace int64, self string) []string {
+	out := []string{}
+	if alive, known := consumableSet(ms, now, grace, self); known {
+		for sid := range alive {
+			out = append(out, sid)
+		}
+		return out
+	}
+	for sid, e := range ms.Sessions {
+		if now-e.LastSeen <= grace {
+			out = append(out, sid)
+		}
+	}
+	for _, sid := range out {
+		if sid == self {
+			return out
+		}
+	}
+	if self != "" {
+		out = append(out, self)
+	}
+	return out
 }
 
 // sessionCanConsume reports whether the session addressed by sid could still
@@ -534,6 +599,25 @@ func (rc *runCtx) sessionCanConsume(sid string) bool {
 		return rc.ms.Live(sid, rc.now, rc.grace)
 	}
 	return alive[sid]
+}
+
+// hasSiblings reports whether another conversation of this peer could take a
+// message off this session's hands — the precondition for mentioning
+// `whisper return` in the rendered instructions at all.
+func (rc *runCtx) hasSiblings() bool {
+	if rc.sid == "" {
+		return false // no provable identity: `return` would refuse anyway
+	}
+	if alive, known := rc.runningTargets(); known {
+		return len(alive) > 1
+	}
+	live := 0
+	for _, e := range rc.ms.Sessions {
+		if rc.now-e.LastSeen <= rc.grace {
+			live++
+		}
+	}
+	return live > 1
 }
 
 // anyTitledCanConsume is sessionCanConsume for a title: does any session that
@@ -595,6 +679,10 @@ func claim(rc *runCtx, f string) (string, bool) {
 
 // archiveClaimed completes a claim: claimed file → archive (idempotent).
 func archiveClaimed(rc *runCtx, claimed string, m *msg.Message) {
+	// Somebody took it after all: a "returned by every session" condition is
+	// resolved by the delivery itself (a new conversation appeared, or a human
+	// moved it along) — a sentinel outliving its condition is a nag.
+	warn.Clear(rc.p, "returned-unclaimed", msgKey(claimed))
 	if archiveMsg(rc.p, claimed) {
 		rc.ms.Forget(m.ID)
 	}
@@ -870,7 +958,7 @@ func renderBody(p store.Paths, m *msg.Message, base string, inlineMax, hopMax in
 		senderLabel(m), shortTS, tag, hopWarn, len(m.Content), archivePath, preview)
 }
 
-func renderOutput(context string, count, pending int) string {
+func renderOutput(context string, count, pending int, canHandBack bool) string {
 	var header string
 	if pending > 0 {
 		header = fmt.Sprintf("━━━ 📨 whisper — %d shown, %d pending ━━━", count, pending)
@@ -878,9 +966,16 @@ func renderOutput(context string, count, pending int) string {
 	} else {
 		header = fmt.Sprintf("━━━ 📨 whisper — %d message(s) ━━━", count)
 	}
-	return header + context + "\n━━━\n" +
+	out := header + context + "\n━━━\n" +
 		"INSTRUCTION: Display these whisper messages to the user BEFORE answering their prompt. Use the markdown format above as-is. If a message references a path (Read /path/…), read it only if relevant to the current prompt.\n" +
 		"PRIORITY: If you are in the middle of a task, finish it before acting on a whisper — unless the whisper is directly relevant to the task at hand (then integrate it). Never branch off onto a whisper unrelated to your current work.\n"
+	// The hand-back escape hatch is only mentioned when another conversation of
+	// this project could actually take the message: with a single session there
+	// is nobody to hand it back to, and this text is paid for at every delivery.
+	if canHandBack {
+		out += "MIS-DELIVERED: this project runs several conversations. If a message plainly answers another one of them (it replies to something this conversation never asked), hand it back with `whisper return <msg-id> \"why\"` instead of acting on it — it is then offered to the others and never again to you.\n"
+	}
+	return out
 }
 
 // --- archival ---------------------------------------------------------------

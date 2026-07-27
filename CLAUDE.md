@@ -32,6 +32,7 @@ whisper list [--sessions]
 whisper clean [days]
 whisper doctor [--fix] [--yes] [--list-orphans]
 whisper rehome <wrong-peer> <correct-peer> [--yes]
+whisper return <msg-id> [reason]  # hand a message back: it was meant for another session here
 whisper wake [on|off|status]      # autonomous wake: kill switch + who is watching
 ```
 
@@ -86,6 +87,7 @@ Several Claude Code conversations can share one project/peer; a message can targ
 - **Every rendered line says WHICH conversation speaks**: `> **peer/Title**`, or `> **peer/#12345678**` (short session id) when the sender is untitled, from `from_session`/`from_session_id` — re-validated at render time, since those fields can arrive from the network. `state/delivery.log` records the same under a `senders` key, so a post-mortem can tell two sessions of one peer apart (measured 26/07/2026: two of them issued contradictory production orders 20 min apart, and both rendered as the same `> **peer**` line).
 - **Expiry depends on WHO chose the address.** Past `WHISPER_ROUTE_TIMEOUT` (default 8h): an address the OPERATOR chose (`-s`, so the message carries `session`) is handed to the next consuming session as *metadata only* (from/target/archive path — never the content) with an `unrouted` sentinel; an address the TOOL chose (a reply's automatic `session_id`, with no `session`) falls back to peer level and is delivered IN FULL to the next session that prompts, behind a `re-routed` banner naming the target that never answered. A default nobody asked for must never turn an immediate delivery into archived content nobody reads. The convention "`session_id` alone = automatic" IS part of the disk contract: a future flag addressing a session BY ID must mark itself explicitly, or it would silently inherit the fallback. `'*'` never escalates before the grace.
 - **`unrouted-pending`** appears as soon as no session ABLE TO CONSUME carries the target (heartbeat inside grace AND a live process, `runningSessions`), and it names which of the two fates awaits (`on_timeout`). The heartbeat alone (36h) meant the most frequent wait — window closed this morning, heartbeat fresh — raised nothing at all: measured 26/07/2026, 5 of 14 peers carried such a session, one closed 28h earlier.
+- **Handing a message back** (`whisper return <msg-id> [reason]`): routing is best-effort by construction, so mis-delivery INSIDE one peer stays possible, and the reader is the only party holding the text that can tell. The returner is recorded in `returned_by[]` and never offered the message again — putting it back for everyone means the most active session takes it again at its next prompt, in a loop, while the intended conversation never sees it. When every session able to consume has returned it, the message is for nobody: a `returned-unclaimed` sentinel raises it to a human instead of letting it circle. Refused for `'*'` (addressed to everyone, nobody to hand it back to), for another peer's mail (the archive is global), and without a provable `CLAUDE_CODE_SESSION_ID`. The rendered instructions mention the verb only when the peer actually runs several conversations.
 - Title grammar (enforced at `send` AND `spool deposit` — the field arrives from the network): NFC-normalized, trimmed, ≤ 64 runes, no control characters, `*` reserved.
 - Renames re-identify: a message sent to your OLD title before you renamed still finds you (bounded by the rename observation instant — never by the registry, which is advisory only, e.g. for the send-time "nobody carries this title" warning and `whisper list --sessions`).
 
@@ -123,6 +125,8 @@ Passive delivery waits for a human prompt: measured 26/07/2026, p50 33 min and p
 
 Four more optional fields carry the addressing (all absent in the historical format, which stays byte-identical): `session`/`session_id` say WHICH session of the recipient must read it (see Session routing), `from_session_id`/`from_session` say which session wrote it — filled by `send` on every message, no flag involved, so a reply can find the conversation that asked.
 
+A fifth, `returned_by[]`, is written by `whisper return` alone: the sessions that were given this message and handed it back ("not for me"). It only ever NARROWS the set of sessions a message is offered to, never widens it, so a corrupt one can at worst make a message wait loudly.
+
 ### The filesystem contract
 
 The on-disk layout is a public interface — external tools (menu-bar apps, editor extensions) read it directly. Treat any change to these as a breaking change:
@@ -134,7 +138,7 @@ The on-disk layout is a public interface — external tools (menu-bar apps, edit
 - `state/wake-off` — kill switch of autonomous wake: exists = disarmed (content is informational only, never parsed)
 - `state/wake/<session-id>.json` — watcher record `{pid, sid, peer, started}`, plus its `<session-id>.lock`. A record is an INTENT, not a proof: a watcher killed by `wake off` or by the hook timeout never cleans up, so a reader must check both the pid and the lock (flock dies with its holder) — `whisper wake status` and `doctor` do
 - `state/wake.log` — append-only JSONL, one line per wake-up REQUESTED (`{ts, sid, peer, msg_id}`)
-- `state/delivery.log` — append-only JSONL, one line per `check-inbox` run that rendered or consumed something (`{ts, ev, sid, title, peer, consume, rendered, consumed[], rendered_ids[]}`). Correlating the two logs is what makes a dead wake path visible
+- `state/delivery.log` — append-only JSONL, one line per `check-inbox` run that rendered or consumed something (`{ts, ev, sid, title, peer, consume, rendered, consumed[], rendered_ids[], senders{}}` — `senders` maps a msg-id to the SENDER's `{sid, title}`), plus one line per `whisper return` (`{ts, ev:"return", sid, peer, msg_id, from, reason}`). Correlating the logs is what makes a dead wake path, or a message nobody wants, visible
 - `state/warnings/*.warn` — fail-loud sentinels. New kinds appear over time (`doctor` enumerates the directory rather than a list), and a given kind only emits the keys that apply: an `unrouted` for an id target carries `target_session_id`, one for a title target carries `target_session`. A reader must tolerate absent keys.
 - `.whisper-peer` — peer-id file in each project root (gitignored)
 
