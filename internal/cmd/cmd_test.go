@@ -534,10 +534,18 @@ func TestTargetedIDBeatsTitle(t *testing.T) {
 	}
 }
 
-// TestTargetedByIDPendingThenEscalates covers the fate of a message addressed to
-// a session that never comes back: visible at once via a sentinel, escalated as
-// metadata only after the timeout — never silently consumed by a bystander.
-func TestTargetedByIDPendingThenEscalates(t *testing.T) {
+// TestTargetedByIDPendingThenFallsBackPeerLevel covers the fate of a message
+// AUTO-addressed (by the reply path, `-r`) to a session that never comes back:
+// visible at once via a sentinel, never consumed by a bystander while it waits,
+// and — once the timeout passes — delivered here IN FULL rather than archived
+// behind a metadata-only banner.
+//
+// Rewritten 27/07/2026 (it asserted the escalation for this case). An address
+// nobody asked for must not cost a delivery: the automatic target is a DEFAULT,
+// and before it existed this very message reached the first session to prompt.
+// The metadata-only escalation stays for an operator's explicit -s, covered by
+// TestTargetedEscalationAfterTimeout.
+func TestTargetedByIDPendingThenFallsBackPeerLevel(t *testing.T) {
 	p := sandbox(t)
 	initPeer(t, "alice")
 	proj := initPeer(t, "bob")
@@ -561,18 +569,18 @@ func TestTargetedByIDPendingThenEscalates(t *testing.T) {
 	old := time.Now().Add(-2 * time.Hour)
 	_ = os.Chtimes(f, old, old)
 	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
-	if !strings.Contains(out, "undelivered") || !strings.Contains(out, "sessGONE12") {
-		t.Fatalf("escalation banner must name the id target: %q", out)
+	if !strings.Contains(out, "private-payload") {
+		t.Fatalf("an automatic target that expired must be delivered IN FULL, not archived: %q", out)
 	}
-	if strings.Contains(out, "private-payload") {
-		t.Error("escalation must be METADATA ONLY, never the content")
+	if !strings.Contains(out, "re-routed") || !strings.Contains(out, "sessGONE12") {
+		t.Errorf("the reader must be told it was aimed at another conversation: %q", out)
 	}
 	if countInbox(p, "bob") != 0 {
-		t.Error("escalated message must be archived")
+		t.Error("the fallback consumes: nobody else must get it a second time")
 	}
 	warns, _ = filepath.Glob(filepath.Join(p.Warnings(), "unrouted-*.warn"))
 	if len(warns) != 0 {
-		t.Errorf("a rendered escalation must leave no unrouted sentinel behind, found %v", warns)
+		t.Errorf("a delivered message must leave no unrouted sentinel behind, found %v", warns)
 	}
 }
 

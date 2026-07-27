@@ -43,6 +43,13 @@ type runCtx struct {
 	now     int64
 	grace   int64
 	timeout int64 // escalation timeout for targeted messages (seconds)
+
+	// Which sessions of this peer still own a live process — resolved once per
+	// run (see runningTargets), never per message: the hook runs at every
+	// prompt and must stay under ~200 ms.
+	running    map[string]bool
+	runningOK  bool // false = the registry cannot tell, fall back to heartbeats
+	runningSet bool // resolved flag (a nil map is a legitimate answer)
 }
 
 // routing decision for one message
@@ -53,7 +60,8 @@ const (
 	actClaim                  // mine (targeted, or untargeted consume-once)
 	actStar                   // broadcast: render + mark seen
 	actRender                 // render without consuming (non-consuming events, degraded)
-	actEscalate               // targeted, unrouted past timeout — escalate loudly
+	actEscalate               // targeted BY THE OPERATOR, unrouted past timeout — escalate loudly
+	actFallback               // auto-targeted, unrouted past timeout — deliver here, in full
 )
 
 // CheckInbox is the UserPromptSubmit hook. It reads the Claude Code event JSON
@@ -229,6 +237,7 @@ func CheckInbox(args []string) int {
 	var consumed []string
 	var rendered []string  // every id put on stdout, consumed or not
 	var escalated []string // sentinel keys to clear once the banner is out
+	senders := map[string]any{}
 	count, pending := 0, 0
 
 	for i, it := range items {
@@ -236,8 +245,11 @@ func CheckInbox(args []string) int {
 		// run before any claim, or a claimed-then-budget-cut message would be
 		// consumed without ever being rendered.
 		body := renderBody(p, it.m, filepath.Base(it.f), inlineMax, hopMax, it.act == actStar)
-		if it.act == actEscalate {
+		switch it.act {
+		case actEscalate:
 			body = escalationBanner(rc, it.f, it.m)
+		case actFallback:
+			body = fallbackBanner(rc, it.f, it.m) + body
 		}
 		if count > 0 && context.Len()+len(body) > outputMax {
 			pending = len(items) - i // nothing consumed for deferred items
@@ -253,6 +265,15 @@ func CheckInbox(args []string) int {
 			}
 			archiveClaimed(rc, claimed, it.m)
 			consumed = append(consumed, it.m.ID)
+		case actFallback:
+			claimed, ok := claim(rc, it.f)
+			if !ok {
+				continue // lost the race — a sibling took the fallback
+			}
+			archiveClaimed(rc, claimed, it.m)
+			consumed = append(consumed, it.m.ID+"(peer-level)")
+			// Delivered in full: the wait this sentinel reported is over.
+			warn.Clear(p, "unrouted-pending", msgKey(it.f))
 		case actEscalate:
 			if !escalateClaim(rc, it.f, it.m) {
 				continue // someone else escalated first
@@ -268,6 +289,9 @@ func CheckInbox(args []string) int {
 		}
 		context.WriteString(body)
 		rendered = append(rendered, it.m.ID)
+		if s := senderSession(it.m); s != nil {
+			senders[it.m.ID] = s
+		}
 		count++
 	}
 
@@ -288,6 +312,15 @@ func CheckInbox(args []string) int {
 		// age. Name them whenever they aren't already named by `consumed`.
 		if len(rendered) != len(consumed) {
 			entry["rendered_ids"] = rendered
+		}
+		// WHO spoke, per message. The log named the sid/title of the RECEIVER
+		// only, so a post-mortem could not reconstruct which conversation of a
+		// peer had issued an order — the 26/07 incident (two sessions of one
+		// peer, contradictory production orders 20 min apart) could only be
+		// reconstructed by hand. The sender's own words for it, never resolved
+		// against any registry: this is an audit trail, not an authority.
+		if len(senders) > 0 {
+			entry["senders"] = senders
 		}
 		journal(p, entry)
 	}
@@ -365,19 +398,63 @@ func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
 		return actClaim
 	}
 	if expiredTargeted(rc, f) {
+		// An address NOBODY ASKED FOR must never cost a delivery. A reply
+		// auto-addressed by the tool (`-r`, see autoTargeted) that no session
+		// claimed falls back to the peer level and is delivered here IN FULL —
+		// exactly what would have happened before that address existed. The
+		// metadata-only escalation is kept for a target the operator CHOSE
+		// (-s), where withholding the content until the reader opts in is the
+		// whole point. Review of 27/07/2026: both reviewers named the automatic
+		// case a regression on the very thing the reply path was written to fix
+		// (an immediate delivery turned into archived content nobody reads).
+		if autoTargeted(m) {
+			return actFallback
+		}
 		return actEscalate
 	}
-	// Waiting. An id the registry does not show as live is worth surfacing NOW
-	// in doctor/whisperbar rather than at the escalation timeout: a malformed,
+	// Waiting. A target that cannot consume is worth surfacing NOW in
+	// doctor/whisperbar rather than at the escalation timeout: a malformed,
 	// retired or foreign-namespace id can never match anyone, and 8h of silence
 	// is how the 26/07 mis-routing stayed invisible for weeks. The registry is
 	// advisory only — this writes a sentinel, it decides nothing.
-	if rc.consume && rc.sid != "" && !rc.ms.Live(target, rc.now, rc.grace) {
+	if rc.consume && rc.sid != "" && !rc.sessionCanConsume(target) {
 		_ = warn.Write(rc.p, "unrouted-pending", msgKey(f), map[string]any{
 			"msg_id": m.ID, "from": m.From, "target_session_id": truncRunes(target, 64),
+			"on_timeout": timeoutFate(m),
 		})
 	}
 	return actSkip
+}
+
+// autoTargeted reports whether a message's session address was chosen BY THE
+// TOOL (the reply path) rather than BY THE OPERATOR.
+//
+// The distinction is carried by a CONVENTION, not by a new field: `session` (a
+// title, or '*') is only ever written by an explicit `-s`, while `session_id`
+// is only ever filled by send's auto-reply targeting (autoReplyTarget) — no
+// flag sets it. So "an id and no title" = automatic, "a title is there" =
+// deliberate. A convention rather than a boolean because the on-disk format is
+// a public interface (whisperbar, the VS Code extension, remote binaries that
+// deposit over the transport): a new field would have to be understood by every
+// reader AND written by every older sender to mean anything, whereas this
+// describes what all of them already write, and an old message keeps its old
+// (explicit) fate.
+//
+// If a flag is ever added that lets an operator address a session BY ID, it
+// MUST mark the message explicitly — reading "id alone" as automatic would then
+// silently downgrade a deliberate address to a peer-level delivery.
+func autoTargeted(m *msg.Message) bool {
+	return m.SessionID != "" && m.Session == ""
+}
+
+// timeoutFate says, in the sentinel an operator reads, what will happen to a
+// waiting targeted message once the route timeout expires. A wait whose outcome
+// is unknown is a wait nobody can triage.
+func timeoutFate(m *msg.Message) string {
+	if autoTargeted(m) {
+		return "delivered peer-level, in full (the address was automatic)"
+	}
+	return "escalated to the next session, metadata only (the address was explicit)"
 }
 
 // routeByTitle routes a message addressed to one session title.
@@ -388,27 +465,90 @@ func routeByTitle(rc *runCtx, f string, m *msg.Message, target string) action {
 	}
 	// Re-identification: I carried this title until recently, the message
 	// arrived BEFORE my rename (local mtime vs local renamed_at — no remote
-	// clocks involved), and nobody live carries it now. A matching session
-	// exists after all — the unrouted-pending condition is resolved (leaving
-	// it was a nag: sentinel outliving a delivered message).
+	// clocks involved), and nobody able to consume carries it now. A matching
+	// session exists after all — the unrouted-pending condition is resolved
+	// (leaving it was a nag: sentinel outliving a delivered message).
 	if rc.consume && rc.sid != "" {
 		if e := rc.ms.Sessions[rc.sid]; e != nil && e.PrevTitle == target &&
-			mtimeOf(f) < e.RenamedAt && !rc.ms.AnyLiveTitled(target, rc.now, rc.grace) {
+			mtimeOf(f) < e.RenamedAt && !rc.anyTitledCanConsume(target) {
 			warn.Clear(rc.p, "unrouted-pending", msgKey(f))
 			return actClaim
 		}
 	}
+	// A title is only ever set by an explicit -s, so its expiry always takes
+	// the metadata-only escalation (see autoTargeted).
 	if expiredTargeted(rc, f) {
 		return actEscalate
 	}
-	// Waiting. If nobody live carries the title, make it visible NOW in
-	// doctor/whisperbar rather than 8h from now.
-	if rc.consume && rc.sid != "" && !rc.ms.AnyLiveTitled(target, rc.now, rc.grace) {
+	// Waiting. If nobody able to consume carries the title, make it visible NOW
+	// in doctor/whisperbar rather than 8h from now.
+	if rc.consume && rc.sid != "" && !rc.anyTitledCanConsume(target) {
 		_ = warn.Write(rc.p, "unrouted-pending", msgKey(f), map[string]any{
 			"msg_id": m.ID, "from": m.From, "target_session": truncRunes(target, 64),
+			"on_timeout": timeoutFate(m),
 		})
 	}
 	return actSkip
+}
+
+// --- who can still consume ---------------------------------------------------
+//
+// A heartbeat inside WHISPER_SESSION_GRACE (36 h) says "this conversation
+// prompted recently", never "its window is still open". Measured on the live
+// bus 26/07/2026: 5 of 14 peers carried a session inside grace whose process
+// had been gone for hours, up to 28 h. Routing decisions and the sentinels that
+// make a wait visible must not rest on that: until 27/07/2026 the
+// unrouted-pending sentinel was written only when the target had NOT
+// heartbeated within 36 h, i.e. never in the most frequent case (window closed
+// this morning, heartbeat fresh) — the wait it exists to expose was invisible
+// in doctor, in state/warnings/ and in the menu-bar app alike.
+
+// runningTargets resolves, once per run, which sessions of this peer own a live
+// Claude Code process (provenRunning, shared with send).
+//
+// The native registry only DECIDES when it proves it covers this surface, and
+// it proves that by knowing about US: check-inbox always runs inside a session,
+// so a registry that cannot see our own process (CLAUDE_CONFIG_DIR divergence
+// between the hook's shell and the app, another entrypoint, an isolated
+// profile) says "cannot tell", never "nothing is running". Same test as the
+// wake watcher (runningSessionCount, wakewait.go); `send` trusts it differently
+// because it is just as often a plain shell with no session of its own.
+func (rc *runCtx) runningTargets() (map[string]bool, bool) {
+	if !rc.runningSet {
+		rc.runningSet = true
+		if alive, known := provenRunning(rc.ms, rc.now, rc.grace); known && rc.sid != "" && alive[rc.sid] {
+			rc.running, rc.runningOK = alive, true
+		}
+	}
+	return rc.running, rc.runningOK
+}
+
+// sessionCanConsume reports whether the session addressed by sid could still
+// take a message here and now. Falls back to the heartbeat when the registry
+// cannot tell — refusing to write a sentinel is a wait nobody sees, writing one
+// wrongly is a false alarm; the sentinel is advisory, so it errs on saying too
+// little rather than deciding on evidence it does not have.
+func (rc *runCtx) sessionCanConsume(sid string) bool {
+	alive, known := rc.runningTargets()
+	if !known {
+		return rc.ms.Live(sid, rc.now, rc.grace)
+	}
+	return alive[sid]
+}
+
+// anyTitledCanConsume is sessionCanConsume for a title: does any session that
+// can still consume currently carry it?
+func (rc *runCtx) anyTitledCanConsume(title string) bool {
+	alive, known := rc.runningTargets()
+	if !known {
+		return rc.ms.AnyLiveTitled(title, rc.now, rc.grace)
+	}
+	for sid := range alive {
+		if e := rc.ms.Sessions[sid]; e != nil && e.Title == title {
+			return true
+		}
+	}
+	return false
 }
 
 // routeStar routes a '*' message: every live session renders it once.
@@ -462,12 +602,22 @@ func archiveClaimed(rc *runCtx, claimed string, m *msg.Message) {
 
 // escalationBanner renders (purely) the METADATA-ONLY banner for an
 // unroutable targeted message: the content was addressed to a specific
-// conversation — the reader decides whether to open it.
+// conversation the OPERATOR chose — the reader decides whether to open it.
 func escalationBanner(rc *runCtx, f string, m *msg.Message) string {
 	archivePath := filepath.Join(rc.p.Archive(), filepath.Base(f))
 	hours := (rc.now - mtimeOf(f)) / 3600
-	return fmt.Sprintf("\n> ⚠ **undelivered**: message from **%s** (%s) targeted %s — nobody answered for %dh. Escalated (metadata only). Content: Read %s",
-		m.From, shortTime(m.Timestamp), targetLabel(m), hours, archivePath)
+	return fmt.Sprintf("\n> ⚠ **undelivered**: message from %s (%s) targeted %s — nobody answered for %dh. Escalated (metadata only). Content: Read %s",
+		senderLabel(m), shortTime(m.Timestamp), targetLabel(m), hours, archivePath)
+}
+
+// fallbackBanner prefixes the FULL body of a message whose automatic address
+// went unanswered past the route timeout: the reader must know it was aimed at
+// another conversation of this peer (it may be stale, or answer a question this
+// session never asked), and that nobody else is going to get it.
+func fallbackBanner(rc *runCtx, f string, m *msg.Message) string {
+	hours := (rc.now - mtimeOf(f)) / 3600
+	return fmt.Sprintf("\n> ↩ **re-routed**: auto-addressed to %s, which never took it in %dh — delivered here instead, in full.",
+		targetLabel(m), hours)
 }
 
 // escalateClaim consumes an escalated message: the inbox→archive rename IS the
@@ -642,6 +792,53 @@ func lastCustomTitle(path string) string {
 
 // --- rendering --------------------------------------------------------------
 
+// senderLabel names WHO is speaking: the peer, and — when the message says so —
+// WHICH of its conversations.
+//
+// Until 27/07/2026 only the peer was rendered, so two sessions of one peer
+// produced two indistinguishable lines `> **peer** (14:02)`. Measured
+// 26/07/2026: two sessions of a single peer issued CONTRADICTORY production
+// orders to the same recipient 20 minutes apart, and the reader had no way to
+// tell them apart — one of the two had resorted to writing its own identity in
+// the message body, by hand, for want of a field. `send` has filled
+// from_session/from_session_id since (26/07), the transport validates them, and
+// until now nobody rendered them.
+//
+// Compact on purpose (this enters a model's context at every prompt): the title
+// when there is one, otherwise the first 8 characters of the session id — an
+// untitled conversation must stay distinguishable from its sibling, and
+// title-less sessions are precisely the ones that accumulated the most waiting
+// time. The title is re-validated here rather than trusted: it can arrive from
+// the network (spool deposit) or from a hand-written file, and it is rendered
+// inside a banner an LLM reads — a control character is an injection vector,
+// not a name. An unusable title degrades to the id, never to silence.
+func senderLabel(m *msg.Message) string {
+	if title := peerid.NormalizeTitle(m.FromSession); peerid.ValidateTitle(title) == nil {
+		return fmt.Sprintf("**%s/%s**", m.From, title)
+	}
+	if peerid.ValidSession(m.FromSessionID) {
+		return fmt.Sprintf("**%s/#%s**", m.From, truncRunes(m.FromSessionID, 8))
+	}
+	return "**" + m.From + "**"
+}
+
+// senderSession returns the sender's session identity for the delivery journal,
+// or nil when the message does not say. Full ids here (unlike the banner): this
+// is the audit trail a post-mortem greps.
+func senderSession(m *msg.Message) map[string]string {
+	e := map[string]string{}
+	if m.FromSessionID != "" {
+		e["sid"] = truncRunes(m.FromSessionID, 64)
+	}
+	if m.FromSession != "" {
+		e["title"] = truncRunes(m.FromSession, 64)
+	}
+	if len(e) == 0 {
+		return nil
+	}
+	return e
+}
+
 func renderBody(p store.Paths, m *msg.Message, base string, inlineMax, hopMax int, copyForStar bool) string {
 	shortTS := shortTime(m.Timestamp)
 	tag := ""
@@ -656,7 +853,7 @@ func renderBody(p store.Paths, m *msg.Message, base string, inlineMax, hopMax in
 	// reply with -r (in_reply_to) — the reply chain that hop-count loop
 	// detection depends on — short of digging through archive/ by hand.
 	if len(m.Content) < inlineMax {
-		return fmt.Sprintf("\n> **%s** (%s)%s%s [%s]: %s", m.From, shortTS, tag, hopWarn, m.ID, m.Content)
+		return fmt.Sprintf("\n> %s (%s)%s%s [%s]: %s", senderLabel(m), shortTS, tag, hopWarn, m.ID, m.Content)
 	}
 	archivePath := filepath.Join(p.Archive(), base)
 	// A '*' original stays in the inbox for the other sessions, so publish a
@@ -669,8 +866,8 @@ func renderBody(p store.Paths, m *msg.Message, base string, inlineMax, hopMax in
 		}
 	}
 	preview := truncRunes(strings.Join(strings.Fields(m.Content), " "), 300)
-	return fmt.Sprintf("\n> **%s** (%s)%s%s: [📂 %d chars — Read %s]\n> Preview: %s…",
-		m.From, shortTS, tag, hopWarn, len(m.Content), archivePath, preview)
+	return fmt.Sprintf("\n> %s (%s)%s%s: [📂 %d chars — Read %s]\n> Preview: %s…",
+		senderLabel(m), shortTS, tag, hopWarn, len(m.Content), archivePath, preview)
 }
 
 func renderOutput(context string, count, pending int) string {
