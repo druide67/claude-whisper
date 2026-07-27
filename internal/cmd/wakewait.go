@@ -34,7 +34,7 @@ import (
 // Six self-imposed bounds, because a watcher that outlives its usefulness is a
 // daemon in disguise, and because a wake-up that arrives in 5 s does not only
 // make the ANSWER fast — it makes the MISTAKE fast, with nobody watching:
-//   - one watcher per session (non-blocking flock on state/wake/<sid>.lock):
+//   - one watcher per session (non-blocking flock on run/wake/<sid>.lock):
 //     every Stop arms one, so a second arrival must exit — queueing behind the
 //     first would stack one blocked process per turn of the conversation;
 //   - it refuses to run at all on a surface with no next turn to wake
@@ -393,7 +393,7 @@ func surfaceKey(name string) string {
 // Counting is done on the wake journal, which is already read for the
 // announcement memory — no new state, nothing to lock.
 func wakeBudget(p store.Paths, peer, sid string, hist *wakeHistory) (code int, stop bool) {
-	if fileExists(wakeTripPath(p, sid)) {
+	if wakeTrippedFor(p, sid) {
 		return 0, true // locked out until a human clears it; the sentinel is already on disk
 	}
 	now := time.Now()

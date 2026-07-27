@@ -413,22 +413,21 @@ func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
 	// when the native registry sees OUR OWN process (consumableSet), i.e. when it
 	// proves it covers this surface; otherwise nothing here decides.
 	if rc.consume {
-		if alive, known := rc.runningTargets(); known {
-			if alive[target] {
-				return actSkip // it keeps its mail, however long it takes
-			}
-			// Proven gone. The timeout exists for the DOUBT, and there is none
-			// here: a window that is not running cannot take this message. An
-			// address nobody asked for must not cost a delivery, so a reply
-			// auto-addressed by the tool (`-r`, see autoTargeted) falls back to
-			// the peer level NOW — before that address existed this very reply
-			// reached the next prompt (measured p50 33 min against the 8 h it
-			// waited since). An explicit -s is the operator's choice and keeps
-			// its metadata-only escalation on the timeout: withholding the
-			// content until a reader opts in is the whole point of that address.
-			if autoTargeted(m) {
-				return actFallback
-			}
+		if alive, known := rc.runningTargets(); known && alive[target] {
+			return actSkip // it keeps its mail, however long it takes
+		}
+		// Proven gone (provenGone: POSITIVE evidence, never mere absence). The
+		// timeout exists for the DOUBT, and there is none here: a window that is
+		// not running cannot take this message. An address nobody asked for must
+		// not cost a delivery, so a reply auto-addressed by the tool (`-r`, see
+		// autoTargeted) falls back to the peer level NOW — before that address
+		// existed this very reply reached the next prompt (measured p50 33 min
+		// against the 8 h it waited since). An explicit -s is the operator's
+		// choice and keeps its metadata-only escalation on the timeout:
+		// withholding the content until a reader opts in is the whole point of
+		// that address.
+		if autoTargeted(m) && rc.provenGone(target) {
+			return actFallback
 		}
 	}
 	if expiredTargeted(rc, f) {
@@ -503,8 +502,22 @@ func routeByTitle(rc *runCtx, f string, m *msg.Message, target string) action {
 			return actClaim
 		}
 	}
+	// Liveness BEFORE age, exactly as in routeByID (the two halves of the same
+	// rule; this one was still inverted after the 27/07/2026 fix). A window that
+	// carries the title and owns a live process is not unreachable, it is simply
+	// not at its keyboard yet: escalating its mail at the timeout empties the
+	// inbox of the one conversation the operator chose, and it never learns the
+	// message existed. Only a PROVEN carrier holds it back — when the registry
+	// cannot tell, the timeout stays the judge, as before.
+	if rc.consume {
+		if _, known := rc.runningTargets(); known && rc.anyTitledCanConsume(target) {
+			return actSkip // it keeps its mail, however long it takes
+		}
+	}
 	// A title is only ever set by an explicit -s, so its expiry always takes
-	// the metadata-only escalation (see autoTargeted).
+	// the metadata-only escalation (see autoTargeted): the target is not proven
+	// live, and the operator's address means the content waits for a reader who
+	// opts in.
 	if expiredTargeted(rc, f) {
 		return actEscalate
 	}
@@ -559,6 +572,28 @@ func consumableSet(ms *multi.State, now, grace int64, self string) (map[string]b
 		return nil, false
 	}
 	return alive, true
+}
+
+// provenGone reports POSITIVE evidence that the session addressed by sid cannot
+// take a message: the peer's own registry HAS an entry for it (so a live process
+// would necessarily appear in the proof set — provenRunning only ever walks
+// those entries) AND that process is not there.
+//
+// The distinction the caller needs is "proven dead" versus "unknown", and the
+// two were conflated until 27/07/2026: a session absent from
+// state/multi/<peer>.json was read as dead and its mail handed to another
+// conversation IN FULL, on the spot. A session can be absent while its window is
+// wide open — multi state lost or reset, GC at 36 h on a conversation that has
+// not prompted since, a transport deposit naming a session id this host has
+// never seen. Waiting costs time; delivering to the wrong conversation cost the
+// 26/07 incident, so absence of evidence buys the timeout back, nothing more.
+func (rc *runCtx) provenGone(sid string) bool {
+	alive, known := rc.runningTargets()
+	if !known {
+		return false
+	}
+	_, everSeen := rc.ms.Sessions[sid]
+	return everSeen && !alive[sid]
 }
 
 // sessionCanConsume reports whether the session addressed by sid could still
@@ -659,10 +694,8 @@ func escalationBanner(rc *runCtx, f string, m *msg.Message) string {
 // or whether its addressee is simply gone.
 func fallbackBanner(rc *runCtx, f string, m *msg.Message) string {
 	reason := fmt.Sprintf("never took it in %dh", (rc.now-mtimeOf(f))/3600)
-	if sid, _ := m.Target(); sid != "" {
-		if alive, known := rc.runningTargets(); known && !alive[sid] {
-			reason = "is no longer running"
-		}
+	if sid, _ := m.Target(); sid != "" && rc.provenGone(sid) {
+		reason = "is no longer running"
 	}
 	return fmt.Sprintf("\n> ↩ **re-routed**: auto-addressed to %s, which %s — delivered here instead, in full.",
 		targetLabel(m), reason)

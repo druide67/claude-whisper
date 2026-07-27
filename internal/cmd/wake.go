@@ -214,7 +214,16 @@ func wakeReset(p store.Paths, args []string) int {
 		if !all && sid != want {
 			continue
 		}
-		if os.Remove(wakeTripPath(p, sid)) == nil {
+		// Both locations: a trip written by an older binary must be clearable by
+		// this one, or `wake reset` says "no session is locked out" while the
+		// session stays locked out.
+		removed := false
+		for _, dir := range wakeDirs(p) {
+			if os.Remove(filepath.Join(dir, sid+".tripped")) == nil {
+				removed = true
+			}
+		}
+		if removed {
 			cleared++
 			warn.Clear(p, "wake-tripped", sid)
 			fmt.Printf("✅ %s may wake again.\n", shortSID(sid))
@@ -238,7 +247,28 @@ func wakeOffPath(p store.Paths) string { return filepath.Join(p.State(), "wake-o
 // <sid>.json record per session — the public "who is armed" view for doctor,
 // `wake status` and the menu-bar app — and one <sid>.tripped per session locked
 // out by the hard wake budget.
-func wakeDir(p store.Paths) string { return filepath.Join(p.State(), "wake") }
+//
+// Under run/, not state/, since 27/07/2026: every file here describes a PROCESS
+// on THIS machine (a pid, a flock file, a lock-out). The VS Code extension
+// declares state/ synchronizable and excludes run/ with a `.stignore` — the same
+// split run/claims/ and run/processing/ already follow. Synced, these files
+// would replicate one host's locks onto another where nobody holds them: the
+// remote flock probe finds them free, doctor reports orphan records, `--fix`
+// deletes lock and record, the deletion travels back, and the next Stop hook on
+// the ORIGIN machine re-creates the lock and arms a SECOND watcher for a session
+// that already has one — the stacking the flock exists to prevent, with two
+// possible exit 2 for one message.
+func wakeDir(p store.Paths) string { return filepath.Join(p.Root, "run", "wake") }
+
+// legacyWakeDir is where the wake runtime lived before that move. A watcher
+// armed by an older binary is still running with its lock and its record in
+// there, so every READER looks in both (wakeDirs) and `wake off` / `doctor --fix`
+// clean up whichever they find; nothing is ever written there again, so the
+// directory empties itself within one WHISPER_WAKE_TTL.
+func legacyWakeDir(p store.Paths) string { return filepath.Join(p.State(), "wake") }
+
+// wakeDirs are the directories readers scan, current first.
+func wakeDirs(p store.Paths) []string { return []string{wakeDir(p), legacyWakeDir(p)} }
 
 // wakeTripPath is the per-session lock-out written when the daily wake budget
 // is exhausted. A plain file for the same reason as the kill switch: it must be
@@ -249,18 +279,39 @@ func wakeTripPath(p store.Paths, sid string) string {
 
 // wakeTripped lists the sessions currently locked out, sorted for stable output.
 func wakeTripped(p store.Paths) []string {
-	entries, err := os.ReadDir(wakeDir(p))
-	if err != nil {
-		return nil
-	}
+	seen := map[string]bool{}
 	var out []string
-	for _, e := range entries {
-		if name := e.Name(); strings.HasSuffix(name, ".tripped") {
-			out = append(out, strings.TrimSuffix(name, ".tripped"))
+	for _, dir := range wakeDirs(p) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasSuffix(name, ".tripped") {
+				continue
+			}
+			if sid := strings.TrimSuffix(name, ".tripped"); !seen[sid] {
+				seen[sid] = true
+				out = append(out, sid)
+			}
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// wakeTrippedFor reports whether sid is locked out, wherever the trip file sits.
+// A lock-out written by an older binary must keep locking that session out: it
+// says a conversation ran away, and a path change is not a reason to let it run
+// again.
+func wakeTrippedFor(p store.Paths, sid string) bool {
+	for _, dir := range wakeDirs(p) {
+		if fileExists(filepath.Join(dir, sid+".tripped")) {
+			return true
+		}
+	}
+	return false
 }
 
 func wakeLogPath(p store.Paths) string { return filepath.Join(p.State(), "wake.log") }
@@ -271,7 +322,7 @@ func deliveryLogPath(p store.Paths) string { return filepath.Join(p.State(), "de
 
 // --- watcher records --------------------------------------------------------
 
-// watcherRecord is state/wake/<sid>.json: which process watches which peer's
+// watcherRecord is run/wake/<sid>.json: which process watches which peer's
 // inbox on behalf of which session.
 type watcherRecord struct {
 	PID     int    `json:"pid"`
@@ -290,35 +341,40 @@ func watcherRecordPath(p store.Paths, sid string) string {
 // record proves an INTENT to watch, never that a watcher is still there —
 // see watcherAlive.
 func wakeRecords(p store.Paths) []watcherRecord {
-	entries, err := os.ReadDir(wakeDir(p))
-	if err != nil {
-		return nil
-	}
 	var out []watcherRecord
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		full := filepath.Join(wakeDir(p), e.Name())
-		b, err := os.ReadFile(full)
+	for _, dir := range wakeDirs(p) {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
-		var r watcherRecord
-		if json.Unmarshal(b, &r) != nil {
-			continue
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			full := filepath.Join(dir, e.Name())
+			b, err := os.ReadFile(full)
+			if err != nil {
+				continue
+			}
+			var r watcherRecord
+			if json.Unmarshal(b, &r) != nil {
+				continue
+			}
+			r.path = full
+			if r.SID == "" {
+				r.SID = strings.TrimSuffix(e.Name(), ".json")
+			}
+			out = append(out, r)
 		}
-		r.path = full
-		if r.SID == "" {
-			r.SID = strings.TrimSuffix(e.Name(), ".json")
-		}
-		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Peer != out[j].Peer {
 			return out[i].Peer < out[j].Peer
 		}
-		return out[i].SID < out[j].SID
+		if out[i].SID != out[j].SID {
+			return out[i].SID < out[j].SID
+		}
+		return out[i].path < out[j].path // one sid can appear in both locations
 	})
 	return out
 }
@@ -338,14 +394,23 @@ func wakeRecords(p store.Paths) []watcherRecord {
 // looked at — in a directory nothing ever purges and that every arming watcher
 // reads. No file means no watcher ever armed for that session here, which is
 // the answer anyway.
+//
+// The lock is looked up NEXT TO THE RECORD, not in the current wakeDir: during
+// the run/wake migration a watcher armed by an older binary holds the lock that
+// sits beside its own record, and probing the new location would find no file,
+// call a live watcher gone and let a second one arm on that session.
 func watcherAlive(p store.Paths, r watcherRecord) bool {
 	if r.PID <= 0 || !processAlive(r.PID) {
 		return false
 	}
-	if !fileExists(watcherLockPath(p, r.SID)) {
+	dir := wakeDir(p)
+	if r.path != "" {
+		dir = filepath.Dir(r.path)
+	}
+	if !fileExists(filepath.Join(dir, r.SID+".lock")) {
 		return false
 	}
-	if release, free := store.TryLock(filepath.Join(wakeDir(p), r.SID)); free {
+	if release, free := store.TryLock(filepath.Join(dir, r.SID)); free {
 		release()
 		return false
 	}
@@ -380,6 +445,18 @@ func watcherLockPath(p store.Paths, sid string) string {
 // suspect the wake path is broken. A real sibling holds the lock for its whole
 // life, so it is still refused; a probe is gone within a tick.
 func acquireWatcherLock(p store.Paths, sid string) (release func(), ok bool) {
+	// Migration window: a watcher armed by an older binary holds the lock in the
+	// legacy directory, and taking a lock at the new path would arm a second one
+	// for the same session. Probed only if the file is already there — TryLock
+	// opens O_CREATE, and re-creating files in the directory we are leaving would
+	// keep it alive forever.
+	if fileExists(filepath.Join(legacyWakeDir(p), sid+".lock")) {
+		if rel, free := store.TryLock(filepath.Join(legacyWakeDir(p), sid)); free {
+			rel()
+		} else {
+			return func() {}, false
+		}
+	}
 	target := filepath.Join(wakeDir(p), sid)
 	for i := 0; ; i++ {
 		if release, ok = store.TryLock(target); ok {
@@ -403,7 +480,7 @@ const (
 // A watcher holds its lock for its whole life and never deletes the file, and
 // its <sid>.json record is deleted on a clean exit — so the lock is the one
 // artefact with no owner and no reaper. On a machine with a few dozen
-// conversations a day, state/wake/ grew without bound, and that directory is
+// conversations a day, the wake directory grew without bound, and it is
 // re-read in full by every `wake status`, every doctor run and every watcher
 // arming (i.e. at the end of every turn).
 //
@@ -448,28 +525,30 @@ func staleWakeLocks(p store.Paths) int { return len(staleWakeLockPaths(p)) }
 // keeping a lock released a second ago costs one inode, while reporting one
 // after every normal watcher expiry would turn doctor into noise.
 func staleWakeLockPaths(p store.Paths) []string {
-	entries, err := os.ReadDir(wakeDir(p))
-	if err != nil {
-		return nil
-	}
 	maxAge := 2 * time.Duration(envInt("WHISPER_WAKE_TTL", 3600)) * time.Second
 	cutoff := time.Now().Add(-maxAge)
 	var out []string
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".lock") {
+	for _, dir := range wakeDirs(p) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || info.ModTime().After(cutoff) {
-			continue
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".lock") {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+			full := filepath.Join(dir, e.Name())
+			release, free := store.TryLock(strings.TrimSuffix(full, ".lock"))
+			if !free {
+				continue // a watcher is holding it right now, whatever the date says
+			}
+			release()
+			out = append(out, full)
 		}
-		full := filepath.Join(wakeDir(p), e.Name())
-		release, free := store.TryLock(strings.TrimSuffix(full, ".lock"))
-		if !free {
-			continue // a watcher is holding it right now, whatever the date says
-		}
-		release()
-		out = append(out, full)
 	}
 	return out
 }

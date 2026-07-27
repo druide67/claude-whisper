@@ -487,7 +487,9 @@ func (d *doctorRun) checkWake(pf *store.PeersFile, peersExist bool) {
 	}
 
 	// Lock files whose watcher died long ago. Nothing else reaps them, and
-	// state/wake/ is re-read in full at the end of every turn.
+	// run/wake/ is re-read in full at the end of every turn. Who still holds a
+	// lock is decided by the flock, never by the date: the file's mtime is the
+	// instant the FIRST watcher of that session armed, and nothing refreshes it.
 	if n := staleWakeLocks(p); n > 0 {
 		d.emitWarn("%d stale lock file(s) in %s (no watcher can still hold them)", n, wakeDir(p))
 		if d.confirm(fmt.Sprintf("remove %d stale lock file(s)", n)) {

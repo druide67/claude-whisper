@@ -224,6 +224,70 @@ func TestARunningTargetKeepsItsMailHoweverOldTheMessage(t *testing.T) {
 	}
 }
 
+// TestARunningTitledTargetKeepsItsMailHoweverOldTheMessage is the same rule on
+// the title path, which kept the inverted order after the id path was fixed: an
+// explicit `-s Busy` to a window that is running was escalated at the timeout,
+// so the inbox of the ONE conversation the operator chose was emptied into a
+// metadata banner shown to a bystander — and the addressee never learnt the
+// message existed. Age is not evidence about where a message belongs.
+func TestARunningTitledTargetKeepsItsMailHoweverOldTheMessage(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+
+	fakeRegistry(t, "sessHERE12", "sessBUSY01") // both windows are open
+	heartbeat(t, p, "bob", "sessBUSY01", "Busy")
+	f := putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-vb04", From: "alice", To: "bob", Content: "deploy-to-production",
+		Session: "Busy",
+	})
+	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0") // as expired as a message can be
+	old := time.Now().Add(-9 * time.Hour)
+	_ = os.Chtimes(f, old, old)
+
+	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "undelivered") {
+		t.Fatalf("a title carried by a running window must not be escalated: %q", out)
+	}
+	if countInbox(p, "bob") != 1 {
+		t.Fatal("the message must still be waiting for the session it names")
+	}
+	if fileExists(filepath.Join(p.Archive(), "msg-1000-vb04.json")) {
+		t.Error("escalation archives the message: the addressee would never see it")
+	}
+}
+
+// TestAnUnknownSessionIdIsNotProofOfDeath: absence from state/multi/<peer>.json
+// is not evidence, and until 27/07/2026 the immediate fallback treated it as
+// such — a reply aimed at a session whose window is WIDE OPEN was handed in
+// full, on the spot, to whichever conversation prompted first. The registry can
+// legitimately not know a live session: multi state lost or reset, GC at 36 h on
+// a window that has not prompted since, a transport deposit naming a session id
+// this host has never seen. Waiting costs time; delivering to the wrong
+// conversation is the 26/07 incident.
+func TestAnUnknownSessionIdIsNotProofOfDeath(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+
+	// Both processes are running; only the reader ever heartbeated here.
+	fakeRegistry(t, "sessHERE12", "sessNEW001")
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-vb05", From: "alice", To: "bob", Content: "run-the-migration",
+		SessionID: "sessNEW001",
+	})
+
+	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "run-the-migration") {
+		t.Fatalf("a target the registry never saw is unknown, not dead: %q", out)
+	}
+	if countInbox(p, "bob") != 1 {
+		t.Error("the timeout is the judge again — the message must still be pending")
+	}
+}
+
 // TestAProvenDeadAutomaticTargetFallsBackWithoutWaiting: the mirror case. The
 // proof is the same one the sentinel two lines above is written from, and it is
 // a certainty, not a suspicion — so an address nobody asked for must not cost 8 h
