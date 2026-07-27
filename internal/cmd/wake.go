@@ -397,8 +397,8 @@ const (
 	watcherLockRetryDelay = 40 * time.Millisecond
 )
 
-// sweepWakeLocks removes the <sid>.lock files of watchers that cannot possibly
-// still be running, and returns how many it removed.
+// sweepWakeLocks removes the <sid>.lock files no watcher holds any more, and
+// returns how many it removed.
 //
 // A watcher holds its lock for its whole life and never deletes the file, and
 // its <sid>.json record is deleted on a clean exit — so the lock is the one
@@ -407,15 +407,21 @@ const (
 // re-read in full by every `wake status`, every doctor run and every watcher
 // arming (i.e. at the end of every turn).
 //
-// Age, not flock, decides: a watcher lives at most WHISPER_WAKE_TTL, so a lock
-// file older than twice that had its holder killed long ago. Probing the lock
-// instead would race an arming watcher for no gain.
+// The unlink happens while HOLDING the flock, and the holder is re-tested here
+// rather than trusted from the listing: a watcher that armed between the count
+// and the sweep keeps its lock, and one still between its open and its flock
+// fails, retries (acquireWatcherLock) and re-creates the file we unlinked.
 func sweepWakeLocks(p store.Paths) int {
 	removed := 0
 	for _, path := range staleWakeLockPaths(p) {
+		release, free := store.TryLock(strings.TrimSuffix(path, ".lock"))
+		if !free {
+			continue
+		}
 		if os.Remove(path) == nil {
 			removed++
 		}
+		release()
 	}
 	return removed
 }
@@ -424,6 +430,23 @@ func sweepWakeLocks(p store.Paths) int {
 // before it asks to fix.
 func staleWakeLocks(p store.Paths) int { return len(staleWakeLockPaths(p)) }
 
+// staleWakeLockPaths lists the lock files no watcher is holding.
+//
+// The flock decides, because it is the only thing that proves a holder: the
+// kernel releases it when its owner dies. Age used to decide alone, and
+// store.TryLock opens the file O_CREATE|O_RDWR without ever writing to it, so
+// its mtime is the instant the FIRST watcher of that session armed and nothing
+// refreshes it afterwards. Any conversation open longer than
+// 2×WHISPER_WAKE_TTL (2 h by default) therefore had `doctor --fix` delete the
+// lock its own live watcher was holding — watcherAlive then read the missing
+// file as "gone", the record was reported orphan and removed, and the next Stop
+// hook created a fresh lock, took it and armed a SECOND watcher on that
+// session: the stacking the flock exists to prevent, with two possible exit 2
+// for one message.
+//
+// Age stays as a prefilter, and can now only make the sweep more conservative:
+// keeping a lock released a second ago costs one inode, while reporting one
+// after every normal watcher expiry would turn doctor into noise.
 func staleWakeLockPaths(p store.Paths) []string {
 	entries, err := os.ReadDir(wakeDir(p))
 	if err != nil {
@@ -440,7 +463,13 @@ func staleWakeLockPaths(p store.Paths) []string {
 		if err != nil || info.ModTime().After(cutoff) {
 			continue
 		}
-		out = append(out, filepath.Join(wakeDir(p), e.Name()))
+		full := filepath.Join(wakeDir(p), e.Name())
+		release, free := store.TryLock(strings.TrimSuffix(full, ".lock"))
+		if !free {
+			continue // a watcher is holding it right now, whatever the date says
+		}
+		release()
+		out = append(out, full)
 	}
 	return out
 }

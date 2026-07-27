@@ -712,6 +712,15 @@ func TestInitStopHookCarriesTheAsyncRewakeContract(t *testing.T) {
 	if to, _ := h["timeout"].(float64); int(to) <= 1200 {
 		t.Errorf("hook timeout (%v) must exceed WHISPER_WAKE_TTL (1200)", h["timeout"])
 	}
+	// The other half of the contract is what a HUMAN reads: without these keys a
+	// turn nobody asked for is announced as "Stop hook feedback", and the only way
+	// to learn that a whisper caused it is to open the conversation.
+	if s, _ := h["rewakeSummary"].(string); !strings.Contains(s, "whisper") {
+		t.Errorf("the notification must name whisper, not the hook mechanism: %v", h["rewakeSummary"])
+	}
+	if body, _ := h["rewakeMessage"].(string); !strings.Contains(body, "NOBODY typed a prompt") {
+		t.Errorf("the rewake body must carry the banner's framing — it may be shown INSTEAD of it: %v", h["rewakeMessage"])
+	}
 }
 
 // Autonomous wake is opt-in. settings.json is USER scope, so installing the
@@ -891,6 +900,47 @@ func TestStaleLockFilesAreSweptByWakeOff(t *testing.T) {
 	}
 	if !fileExists(fresh) {
 		t.Error("a lock young enough to still be held must be left alone")
+	}
+}
+
+// …but the date is not evidence of anything: store.TryLock opens the lock file
+// without ever writing to it, so its mtime is the instant the FIRST watcher of
+// that session armed. A conversation open longer than 2×WHISPER_WAKE_TTL has a
+// lock older than the cutoff while its watcher is holding it, and sweeping that
+// one let the next Stop hook arm a SECOND watcher on the same session.
+func TestSweepLeavesTheLockOfAWatcherThatHoldsIt(t *testing.T) {
+	p := sandbox(t)
+	if err := store.EnsureDir(wakeDir(p)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WHISPER_WAKE_TTL", "60")
+
+	// A watcher armed two hours ago and is still running: it holds the flock, and
+	// nothing has touched the file since it was created.
+	release, free := store.TryLock(filepath.Join(wakeDir(p), testSID))
+	if !free {
+		t.Fatal("the lock must be free in a fresh sandbox")
+	}
+	defer release()
+	held := watcherLockPath(p, testSID)
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(held, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := staleWakeLocks(p); n != 0 {
+		t.Errorf("doctor must not offer to remove a lock somebody holds (offered %d)", n)
+	}
+	if n := sweepWakeLocks(p); n != 0 {
+		t.Errorf("sweeping a held lock lets a second watcher arm on the same session (removed %d)", n)
+	}
+	if !fileExists(held) {
+		t.Fatal("the lock of a live watcher must survive the sweep")
+	}
+	// What the removal really costs: the record of the watcher still holding it
+	// reads as orphan, doctor deletes it, and watchedSessions undercounts.
+	if !watcherAlive(p, watcherRecord{PID: os.Getpid(), SID: testSID, Peer: "bob"}) {
+		t.Error("a watcher whose lock was swept can no longer prove it is alive")
 	}
 }
 

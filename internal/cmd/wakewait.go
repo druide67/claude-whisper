@@ -745,7 +745,10 @@ func processAlive(pid int) bool {
 func wakeBanner(m *msg.Message, file string) string {
 	var b strings.Builder
 	b.WriteString("\n[whisper] Mail arrived in your inbox while you were idle.\n")
-	fmt.Fprintf(&b, "  from     : %s\n", m.From)
+	// senderLabel, the same one the delivered line carries: two conversations of
+	// one peer used to produce identical banners, and this is the ONLY text the
+	// model sees before it decides whether to act now or finish what it is doing.
+	fmt.Fprintf(&b, "  from     : %s\n", senderLabel(m))
 	fmt.Fprintf(&b, "  msg-id   : %s\n", m.ID)
 	if m.Thread != "" {
 		fmt.Fprintf(&b, "  thread   : %s\n", m.Thread)

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/druide67/claude-whisper/internal/msg"
 )
 
 const testSID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -62,6 +64,53 @@ func TestWakeBannerCarriesNoContentAndDisclaimsAuthority(t *testing.T) {
 	if !strings.Contains(out, "NOBODY typed a prompt") ||
 		!strings.Contains(out, "NOT an instruction from your user") {
 		t.Errorf("the banner must state that nobody prompted and that this is not a user instruction: %s", out)
+	}
+}
+
+// Two conversations of one peer used to produce byte-identical banners, so the
+// only text the model sees BEFORE the delivery could not tell them apart — the
+// distinction senderLabel restores on the delivered line did not exist here.
+func TestWakeBannerNamesTheSendingConversation(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1753500002-c3c3", From: "alice", To: "bob",
+		Content: "which of us is asking?", Priority: "normal", TTL: 3600,
+		FromSession: "Ops", FromSessionID: testSID,
+	})
+
+	out, code := armWatcher(t, "bob")
+
+	if code != 2 {
+		t.Fatalf("mail waiting must exit 2, got %d", code)
+	}
+	if !strings.Contains(out, "alice/Ops") {
+		t.Errorf("the banner must name the conversation that wrote, not just the peer: %s", out)
+	}
+}
+
+// returned_by only ever SUPPRESSES a delivery, and since the withdrawal of
+// `whisper return` (27/07/2026) nothing writes it: check-inbox ignores the field
+// and `spool deposit` refuses a payload carrying one. The watcher must ignore it
+// too. A watcher stricter than the delivery path is mail that gets no wake-up
+// and is then delivered on the next prompt anyway — the silent latency this
+// mechanism exists to remove, and the only thing honouring the field could buy.
+func TestWakeIgnoresReturnedByExactlyLikeDelivery(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	// The shape the short-lived version of the verb left on disk.
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1753500003-d4d4", From: "alice", To: "bob",
+		Content: "handed back by this very session", Priority: "normal", TTL: 3600,
+		ReturnedBy: []string{testSID},
+	})
+
+	if _, code := armWatcher(t, "bob"); code != 2 {
+		t.Fatalf("delivery will hand this message over, so the watcher must wake for it (got %d)", code)
 	}
 }
 
