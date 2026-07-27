@@ -103,6 +103,10 @@ func TestRenderRefusesAnUnusableSenderTitle(t *testing.T) {
 // process is gone. Measured on the live bus 26/07/2026: 5 of 14 peers carried
 // such a session, the oldest closed 28 h earlier. Without the sentinel the wait
 // is invisible in doctor, in state/warnings/ and in the menu-bar app alike.
+//
+// The address is an EXPLICIT one (27/07/2026): since a proven-dead AUTOMATIC
+// target now falls back immediately, the operator's -s is the only address that
+// still waits — and therefore the only one left to make visible.
 func TestPendingSentinelForAClosedWindow(t *testing.T) {
 	p := sandbox(t)
 	initPeer(t, "alice")
@@ -114,10 +118,13 @@ func TestPendingSentinelForAClosedWindow(t *testing.T) {
 	heartbeat(t, p, "bob", "sessCLOSED1", "Closed")
 	putMsg(t, p.Inbox("bob"), &msg.Message{
 		ID: "msg-1000-dd01", From: "alice", To: "bob", Content: "for the closed window",
-		SessionID: "sessCLOSED1",
+		SessionID: "sessCLOSED1", Session: "Closed",
 	})
 
-	capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "for the closed window") {
+		t.Fatalf("an address the operator CHOSE keeps its content until the timeout: %q", out)
+	}
 	warns, _ := filepath.Glob(filepath.Join(p.Warnings(), "unrouted-pending-*.warn"))
 	if len(warns) != 1 {
 		t.Fatalf("a fresh heartbeat with no process must still raise the wait, found %d sentinels", len(warns))
@@ -127,7 +134,7 @@ func TestPendingSentinelForAClosedWindow(t *testing.T) {
 		t.Errorf("the sentinel must name the unreachable target: %s", b)
 	}
 	// An operator triaging the sentinel must know what happens next.
-	if !strings.Contains(string(b), "peer-level") {
+	if !strings.Contains(string(b), "metadata only") {
 		t.Errorf("the sentinel must say what the timeout will do with it: %s", b)
 	}
 	if countInbox(p, "bob") != 1 {
@@ -184,6 +191,95 @@ func TestExplicitTargetKeepsTheMetadataOnlyEscalation(t *testing.T) {
 	}
 	if !strings.Contains(out, "undelivered") {
 		t.Errorf("escalation banner expected: %q", out)
+	}
+}
+
+// TestARunningTargetKeepsItsMailHoweverOldTheMessage: liveness is asked BEFORE
+// age. The reviewers of 27/07/2026 reproduced the opposite order — a
+// conversation left open overnight had its reply handed IN FULL to a sibling at
+// the 8 h mark, while it was still running and would have read it at its next
+// prompt. Age is not evidence about where a message belongs.
+func TestARunningTargetKeepsItsMailHoweverOldTheMessage(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+
+	fakeRegistry(t, "sessHERE12", "sessBUSY01") // both windows are open
+	heartbeat(t, p, "bob", "sessBUSY01", "")
+	f := putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-kk01", From: "alice", To: "bob", Content: "deploy-to-production",
+		SessionID: "sessBUSY01",
+	})
+	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0") // as expired as a message can be
+	old := time.Now().Add(-9 * time.Hour)
+	_ = os.Chtimes(f, old, old)
+
+	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "deploy-to-production") {
+		t.Fatalf("a running target's mail must never be re-routed to a sibling: %q", out)
+	}
+	if countInbox(p, "bob") != 1 {
+		t.Error("the message must still be waiting for the session it names")
+	}
+}
+
+// TestAProvenDeadAutomaticTargetFallsBackWithoutWaiting: the mirror case. The
+// proof is the same one the sentinel two lines above is written from, and it is
+// a certainty, not a suspicion — so an address nobody asked for must not cost 8 h
+// of silence. Before this address existed the same reply reached the next prompt
+// (p50 33 min, measured 26/07/2026).
+func TestAProvenDeadAutomaticTargetFallsBackWithoutWaiting(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+
+	fakeRegistry(t, "sessHERE12")             // the target owns no process…
+	heartbeat(t, p, "bob", "sessCLOSED1", "") // …but heartbeated a minute ago
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-ll01", From: "alice", To: "bob", Content: "status-is-green",
+		SessionID: "sessCLOSED1",
+	})
+	// Default WHISPER_ROUTE_TIMEOUT (8 h) and a message written just now: only
+	// the liveness proof can release it.
+	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "status-is-green") {
+		t.Fatalf("a reply whose addressee is proven gone must be delivered now, in full: %q", out)
+	}
+	if !strings.Contains(out, "re-routed") {
+		t.Errorf("the reader must be told it was aimed at another conversation: %q", out)
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("a delivered fallback is consumed, like any other delivery")
+	}
+	warns, _ := filepath.Glob(filepath.Join(p.Warnings(), "unrouted*.warn"))
+	if len(warns) != 0 {
+		t.Errorf("nothing waited, so nothing must be flagged as waiting: %v", warns)
+	}
+}
+
+// TestStarIsArchivedOnceEveryRunningSessionHasSeenIt: the last place where a
+// heartbeat decided. A window closed five minutes ago kept a '*' pending for the
+// whole 36 h grace after the only conversation left had read it — and doctor's
+// watcher check reads that pending count, so it wrote a wake-disarmed sentinel
+// on a healthy peer.
+func TestStarIsArchivedOnceEveryRunningSessionHasSeenIt(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+
+	fakeRegistry(t, "sessOPEN01")            // one window open…
+	heartbeat(t, p, "bob", "sessGONE02", "") // …one closed, heartbeat still fresh
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "-s", "*", "bob", "everyone-read-this"}) })
+
+	out, _ := capture(t, ev("sessOPEN01", ""), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "everyone-read-this") {
+		t.Fatalf("'*' must reach the open window: %q", out)
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("a '*' every running session has read must not stay pending for the grace")
 	}
 }
 

@@ -283,7 +283,7 @@ func CheckInbox(args []string) int {
 		case actStar:
 			if rc.consume && rc.sid != "" {
 				rc.ms.MarkSeen(it.m.ID, rc.sid)
-				tryArchiveMulti(p, rc.ms, it.f, it.m.ID, rc.now, rc.grace)
+				tryArchiveMulti(rc, it.f, it.m.ID)
 				consumed = append(consumed, it.m.ID+"(seen)")
 			}
 		}
@@ -404,16 +404,37 @@ func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
 		warn.Clear(rc.p, "unrouted-pending", msgKey(f))
 		return actClaim
 	}
+	// Liveness is asked BEFORE age (inverted 27/07/2026 — it used to come
+	// second). Age says nothing about where a message belongs: a target that is
+	// running is simply not at its keyboard yet, and handing its mail to another
+	// conversation after 8 h is the mis-routing this address exists to prevent —
+	// on the automatic path the whole content went, so the blast radius was a
+	// production order landing in the wrong conversation. `known` is only true
+	// when the native registry sees OUR OWN process (consumableSet), i.e. when it
+	// proves it covers this surface; otherwise nothing here decides.
+	if rc.consume {
+		if alive, known := rc.runningTargets(); known {
+			if alive[target] {
+				return actSkip // it keeps its mail, however long it takes
+			}
+			// Proven gone. The timeout exists for the DOUBT, and there is none
+			// here: a window that is not running cannot take this message. An
+			// address nobody asked for must not cost a delivery, so a reply
+			// auto-addressed by the tool (`-r`, see autoTargeted) falls back to
+			// the peer level NOW — before that address existed this very reply
+			// reached the next prompt (measured p50 33 min against the 8 h it
+			// waited since). An explicit -s is the operator's choice and keeps
+			// its metadata-only escalation on the timeout: withholding the
+			// content until a reader opts in is the whole point of that address.
+			if autoTargeted(m) {
+				return actFallback
+			}
+		}
+	}
 	if expiredTargeted(rc, f) {
-		// An address NOBODY ASKED FOR must never cost a delivery. A reply
-		// auto-addressed by the tool (`-r`, see autoTargeted) that no session
-		// claimed falls back to the peer level and is delivered here IN FULL —
-		// exactly what would have happened before that address existed. The
-		// metadata-only escalation is kept for a target the operator CHOSE
-		// (-s), where withholding the content until the reader opts in is the
-		// whole point. Review of 27/07/2026: both reviewers named the automatic
-		// case a regression on the very thing the reply path was written to fix
-		// (an immediate delivery turned into archived content nobody reads).
+		// Same rule for a target we could NOT prove anything about: past the
+		// timeout an automatic address falls back in full, an explicit one
+		// escalates as metadata only.
 		if autoTargeted(m) {
 			return actFallback
 		}
@@ -576,7 +597,7 @@ func routeStar(rc *runCtx, f string, m *msg.Message) action {
 	if rc.ms.HasSeen(m.ID, rc.sid) {
 		// already rendered here — but re-check archival (a sibling may have
 		// gone stale meanwhile)
-		tryArchiveMulti(rc.p, rc.ms, f, m.ID, rc.now, rc.grace)
+		tryArchiveMulti(rc, f, m.ID)
 		return actSkip
 	}
 	return actStar
@@ -631,10 +652,20 @@ func escalationBanner(rc *runCtx, f string, m *msg.Message) string {
 // went unanswered past the route timeout: the reader must know it was aimed at
 // another conversation of this peer (it may be stale, or answer a question this
 // session never asked), and that nobody else is going to get it.
+//
+// The reason is the one the routing actually used: a proven-dead target is
+// re-routed immediately, so "never took it in 0h" would be nonsense — and a
+// reader deciding what to do with a stray order needs to know whether it waited
+// or whether its addressee is simply gone.
 func fallbackBanner(rc *runCtx, f string, m *msg.Message) string {
-	hours := (rc.now - mtimeOf(f)) / 3600
-	return fmt.Sprintf("\n> ↩ **re-routed**: auto-addressed to %s, which never took it in %dh — delivered here instead, in full.",
-		targetLabel(m), hours)
+	reason := fmt.Sprintf("never took it in %dh", (rc.now-mtimeOf(f))/3600)
+	if sid, _ := m.Target(); sid != "" {
+		if alive, known := rc.runningTargets(); known && !alive[sid] {
+			reason = "is no longer running"
+		}
+	}
+	return fmt.Sprintf("\n> ↩ **re-routed**: auto-addressed to %s, which %s — delivered here instead, in full.",
+		targetLabel(m), reason)
 }
 
 // escalateClaim consumes an escalated message: the inbox→archive rename IS the
@@ -912,15 +943,48 @@ func archiveMsg(p store.Paths, f string) bool {
 	return true
 }
 
-// tryArchiveMulti archives a '*' message only once every live session has seen
-// it. The seen-set is only forgotten on a successful archive.
-func tryArchiveMulti(p store.Paths, ms *multi.State, f, msgID string, now, grace int64) {
-	if !ms.AllLiveSeen(msgID, now, grace) {
+// tryArchiveMulti archives a '*' message only once every session that can still
+// render it has seen it. The seen-set is only forgotten on a successful archive.
+func tryArchiveMulti(rc *runCtx, f, msgID string) {
+	if !rc.allConsumersSeen(msgID) {
 		return
 	}
-	if archiveMsg(p, f) {
-		ms.Forget(msgID)
+	if archiveMsg(rc.p, f) {
+		rc.ms.Forget(msgID)
 	}
+}
+
+// allConsumersSeen reports whether every session that could still render msgID
+// has done so — the archival condition for a '*' message, and the last place
+// where a heartbeat used to DECIDE.
+//
+// Measured 27/07/2026: a peer whose second window closed five minutes ago kept
+// its broadcast pending for the whole 36 h grace after the only conversation
+// left had read it, and doctor's watcher check turned that stale pending into a
+// wake-disarmed sentinel on a perfectly healthy peer — a sentinel crying wolf,
+// which is the failure this lot removes everywhere else.
+//
+// Direction of the error, chosen deliberately: this decides an ARCHIVE, so too
+// strict means a window loses a broadcast it had not read yet. It only tightens
+// when the native registry proves it covers this surface (it lists our own
+// process, consumableSet); a session it does not list cannot render anything,
+// so waiting for its seen-mark delays the archive without ever delivering. The
+// residual cost is a conversation RESUMED under the same id inside the grace,
+// which no longer gets the broadcast. When the registry cannot prove it covers
+// us, nothing changes: the heartbeat rule stands and the message waits.
+func (rc *runCtx) allConsumersSeen(msgID string) bool {
+	alive, known := rc.runningTargets()
+	if !known {
+		return rc.ms.AllLiveSeen(msgID, rc.now, rc.grace)
+	}
+	for sid := range alive {
+		if !rc.ms.HasSeen(msgID, sid) {
+			return false
+		}
+	}
+	// consumableSet only answers `known` when it found OUR OWN live process, so
+	// the set is never empty: this cannot archive a message nobody has read.
+	return true
 }
 
 // archiveFile moves f to archive/. A concurrent archive (ENOENT) is idempotent

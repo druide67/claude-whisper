@@ -142,7 +142,7 @@ whisper send -s '*' website "FYI everyone: deploy at 5pm"
 
 Only the session titled `SEO` sees the first message — the others aren't even shown it. `-s '*'` goes to every live session (archived once all have seen it). Without `-s`, nothing changes: first session to prompt takes the message.
 
-Delivery is exactly-once (atomic claim before rendering), and nothing is ever lost: a message targeting a title nobody carries waits, shows up in `whisper doctor`, and after 8 hours (`WHISPER_ROUTE_TIMEOUT`) is loudly handed to the next session as metadata. A reply that the tool addressed automatically doesn't even cost that: past the same delay it simply falls back to the peer level and is delivered in full, since nobody asked for that address in the first place. `whisper list --sessions` shows which sessions are addressable.
+Delivery is exactly-once (atomic claim before rendering), and nothing is ever lost: a message targeting a title nobody carries waits, shows up in `whisper doctor`, and after 8 hours (`WHISPER_ROUTE_TIMEOUT`) is loudly handed to the next session as metadata. A reply that the tool addressed automatically doesn't even cost that: as soon as its addressee is known to be gone — or, failing that proof, past the same delay — it falls back to the peer level and is delivered in full, since nobody asked for that address in the first place. A conversation that is still running always keeps its own mail, however long it takes to come back. `whisper list --sessions` shows which sessions are addressable.
 
 Every delivered line names the conversation that wrote it — `> **website/SEO**`, or `> **website/#4f3a1c02**` for a session that was never renamed — so two conversations of one peer can no longer be mistaken for each other.
 
