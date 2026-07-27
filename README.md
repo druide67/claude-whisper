@@ -67,7 +67,6 @@ Repeat for each project with a unique peer-id (e.g. `backend`, `mobile`, `api`).
 | `whisper clean [days]` | Remove archived messages older than N days (default: 7) |
 | `whisper doctor` | Diagnose the whole bus: orphan inboxes, stale peers, unresolved warnings |
 | `whisper rehome <wrong> <right>` | Move messages sent to a misspelled peer-id |
-| `whisper return <msg-id> "why"` | Hand a message back: it was meant for another conversation of this project |
 | `whisper wake [on\|off\|status\|reset]` | Autonomous wake-up: arm it, turn it off, see which sessions are watching, clear a locked-out one |
 
 Messages are received automatically — the hook injects them into Claude's context at the next prompt. Empty inbox = silent, zero tokens.
@@ -145,13 +144,7 @@ Only the session titled `SEO` sees the first message — the others aren't even 
 
 Delivery is exactly-once (atomic claim before rendering), and nothing is ever lost: a message targeting a title nobody carries waits, shows up in `whisper doctor`, and after 8 hours (`WHISPER_ROUTE_TIMEOUT`) is loudly handed to the next session as metadata. A reply that the tool addressed automatically doesn't even cost that: past the same delay it simply falls back to the peer level and is delivered in full, since nobody asked for that address in the first place. `whisper list --sessions` shows which sessions are addressable.
 
-Every delivered line names the conversation that wrote it — `> **website/SEO**`, or `> **website/#4f3a1c02**` for a session that was never renamed — so two conversations of one peer can no longer be mistaken for each other. And when a message does land in the wrong one, the reader hands it back:
-
-```bash
-whisper return msg-1712150400-a3f2 "this answers a question I never asked"
-```
-
-It goes back into the inbox for the OTHER conversations, and never to the one that returned it — otherwise the busiest session simply grabs it again on its next prompt. If every conversation hands it back, it is nobody's: whisper stops shuffling it and raises a sentinel for you.
+Every delivered line names the conversation that wrote it — `> **website/SEO**`, or `> **website/#4f3a1c02**` for a session that was never renamed — so two conversations of one peer can no longer be mistaken for each other.
 
 ### Autonomous wake-up — don't wait for the next prompt
 

@@ -56,20 +56,21 @@ type Message struct {
 	// FromSessionID) and is advisory only: never route on it alone.
 	FromSession string `json:"from_session,omitempty"`
 
-	// ReturnedBy lists the sessions that were given this message and HANDED IT
-	// BACK — `whisper return`, for mail that is obviously meant for another
-	// conversation of the same project. They are never offered it again.
+	// ReturnedBy is RESERVED, and nothing in this binary reads or writes it.
 	//
-	// Excluding the returner is the whole point: without it the most active
-	// session of the peer simply takes the message back at its next prompt, in
-	// a loop, while the conversation it was written for never sees it. And once
-	// every session that could consume has returned it, the message is for
-	// nobody — a human decides, rather than it circling forever (a `returned-
-	// unclaimed` sentinel says so). Both rules come from a peer that lived the
-	// 26/07/2026 mis-delivery.
+	// It was introduced with a `whisper return` verb (a session handing back
+	// mail meant for another conversation of the same project) that the
+	// 27/07/2026 review withdrew: resurrecting a message from the GLOBAL archive
+	// on an id alone let a session that had never received it put it back in the
+	// inbox, and the one that had already acted on it got it a second time — a
+	// twice-executed instruction is the exact failure that produced contradictory
+	// production orders on 26/07.
 	//
-	// Append-only, and never a delivery AUTHORITY: it can only ever narrow the
-	// set of sessions offered a message, never widen it.
+	// The field survives the verb so that a message written by that short-lived
+	// version still round-trips through Parse/Marshal unchanged. Delivery ignores
+	// it, and spoolDeposit refuses a deposit that carries one: a list of session
+	// ids that suppresses a delivery is a field only a reader may ever write, and
+	// there is no reader writing it any more.
 	ReturnedBy []string `json:"returned_by,omitempty"`
 }
 

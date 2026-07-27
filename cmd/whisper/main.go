@@ -37,7 +37,6 @@ func run(argv0 string, args []string) int {
 		"init":         cmd.Init,
 		"rehome":       cmd.Rehome,
 		"check-inbox":  cmd.CheckInbox,
-		"return":       cmd.Return,
 		"wake":         cmd.Wake,
 		"wake-wait":    cmd.WakeWait,
 		"spool-server": cmd.SpoolServer,
@@ -67,11 +66,6 @@ Commands:
   list [--sessions]
   clean [days]
   init <peer-id> [project-dir] [--wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
-  return <msg-id> [reason]
-                         (hand a message back: it was meant for another
-                          conversation of this project. The returning session
-                          is never offered it again; when every one of them has
-                          returned it, a sentinel raises it to a human.)
   rehome <wrong-peer> <correct-peer> [--yes]
   doctor [--fix] [--yes] [--list-orphans]
   wake [on|off|status|reset [<session-id>|--all]]

@@ -19,3 +19,18 @@ func TestArgv0Dispatch(t *testing.T) {
 		t.Errorf("bare invocation should exit 1, got %d", code)
 	}
 }
+
+// The `return` verb was withdrawn by the 27/07/2026 review: it resurrected an
+// already-delivered message from the GLOBAL archive on an id alone, so a session
+// that had never received it could put it back in the inbox and the session that
+// had already acted on it got it a second time. No dispatch entry, and none via
+// the argv[0] symlink either — the dispatch map is the only door.
+func TestReturnVerbIsGone(t *testing.T) {
+	t.Setenv("WHISPER_DIR", t.TempDir())
+	if code := run("whisper", []string{"return", "msg-1000-ab01", "not mine"}); code != 1 {
+		t.Errorf("`whisper return` must be an unknown command, got exit %d", code)
+	}
+	if code := run("/usr/local/bin/whisper-return", []string{"msg-1000-ab01"}); code != 1 {
+		t.Errorf("the argv[0] form must be unknown too, got exit %d", code)
+	}
+}

@@ -190,6 +190,15 @@ func spoolDeposit(p store.Paths, peer string) int {
 			return errf(1, "spool-server: invalid from_session: %v", err)
 		}
 	}
+	// returned_by is written by NOBODY: the `whisper return` verb that filled it
+	// was withdrawn (27/07/2026 review), and no sender has ever had a reason to
+	// pre-fill the list of sessions a message was handed back by. A remote peer
+	// learns local session ids from the from_session_id of the mail it receives,
+	// so accepting the field would hand it a way to name conversations in a
+	// message it deposits — a field only a reader may ever write.
+	if len(parsed.ReturnedBy) > 0 {
+		return errf(1, "spool-server: returned_by is not a sender field — refused")
+	}
 
 	// Uniqueness across the WHOLE message lifecycle, not just the inbox: an id
 	// in run/claims/** or run/processing/ is being delivered right now, and an
