@@ -295,6 +295,24 @@ var attendedSurfaces = map[string]bool{
 
 // headlessSurfaces are the entrypoints that are KNOWN to have no next turn.
 // Refusing there is normal operation, so it is silent — no sentinel.
+//
+// The last three were read out of the shipped binary on 27/07/2026 (Claude Code
+// 2.1.220), which carries the exhaustive set of entrypoint values and groups
+// them itself: `bench` sits beside the three SDK values in the non-interactive
+// test, and anything starting with `claude-coworker` is grouped with
+// `local-agent` — consistent with Cowork being send-only here, since its
+// sandboxed hook cannot reach the host filesystem. They used to fall through to
+// the unknown branch and cost the operator a wake-unknown-surface sentinel for
+// normal operation, which is how a fail-loud channel becomes noise.
+//
+// NOT added, on the same evidence: `local_agent` (the binary rewrites it to
+// `local-agent` at startup, so no hook ever observes it) and the interactive
+// values missing from attendedSurfaces — `ssh-remote`, `claude-security`,
+// `remote_trigger`. The binary attaches no behaviour to the first two beyond
+// the default cli branch, which is a name, not proof that a human is attending;
+// `remote_trigger` is the scheduled-routine entrypoint. Arming there would burn
+// the message's one announcement on nobody, so they keep the loud refusal and
+// the WHISPER_WAKE_SURFACES escape hatch.
 var headlessSurfaces = map[string]bool{
 	"sdk-cli":                   true, // `claude -p`, measured 27/07/2026
 	"sdk-ts":                    true,
@@ -302,6 +320,9 @@ var headlessSurfaces = map[string]bool{
 	"mcp":                       true,
 	"claude-code-github-action": true,
 	"local-agent":               true,
+	"bench":                     true,
+	"claude-coworker":           true,
+	"claude-coworker-terminal":  true,
 }
 
 // refuseHeadlessSurface stops the watcher on a run that cannot be woken.

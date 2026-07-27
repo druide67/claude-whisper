@@ -89,24 +89,6 @@ func (s *State) Live(sid string, now, grace int64) bool {
 	return e != nil && now-e.LastSeen <= grace
 }
 
-// LiveTitles returns the set of titles carried by live sessions, plus the
-// count of live anonymous sessions.
-func (s *State) LiveTitles(now, grace int64) (titles []string, anonymous int) {
-	seen := map[string]bool{}
-	for _, e := range s.Sessions {
-		if now-e.LastSeen > grace {
-			continue
-		}
-		if e.Title == "" {
-			anonymous++
-		} else if !seen[e.Title] {
-			seen[e.Title] = true
-			titles = append(titles, e.Title)
-		}
-	}
-	return titles, anonymous
-}
-
 // AnyLiveTitled reports whether a live session currently carries title.
 func (s *State) AnyLiveTitled(title string, now, grace int64) bool {
 	for _, e := range s.Sessions {

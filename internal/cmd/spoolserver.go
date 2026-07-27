@@ -235,17 +235,51 @@ func spoolDeposit(p store.Paths, peer string) int {
 		grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
 		hours := int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800)) / 3600
 		title := peerid.NormalizeTitle(parsed.Session)
+		// Same evidence as send and delivery: a heartbeat inside grace (36 h)
+		// says the conversation prompted recently, never that its window is
+		// open. Judging on ms.Live alone stayed silent in the most frequent case
+		// there is — window closed this morning, heartbeat fresh — so a remote
+		// sender concluded its reply was routed while delivery had already
+		// decided otherwise, and this reply is the ONLY channel through which it
+		// can learn anything about local routing. known=false (no Claude Code
+		// process visible at all) leaves the heartbeat as the only evidence.
+		alive, known := provenRunning(ms, now, grace)
+		running := func(sid string) bool {
+			if known {
+				return alive[sid]
+			}
+			return ms.Live(sid, now, grace)
+		}
+		anyTitled := func(t string) bool {
+			for sid, e := range ms.Sessions {
+				if e.Title == t && running(sid) {
+					return true
+				}
+			}
+			return false
+		}
 		switch {
-		case parsed.SessionID != "":
+		case parsed.SessionID != "" && !running(parsed.SessionID):
 			// An id target comes from a reply auto-addressed to whichever
 			// session wrote to the remote peer: telling it that conversation is
 			// gone is worth far more than the (nil) secret that an id the sender
 			// already holds is known here.
-			if !ms.Live(parsed.SessionID, now, grace) {
-				fmt.Printf("warning: no live session of %s carries the targeted session_id — message will wait, escalated after %dh\n", m.To, hours)
+			//
+			// The FATE differs from the title case, and the old wording named
+			// the wrong one. An id and no title is an automatic address
+			// (autoTargeted): delivery hands it to the peer level IN FULL — on
+			// the spot once the registry proves the window closed, at the
+			// timeout otherwise — never the metadata-only escalation the word
+			// "escalated" means everywhere else here. A remote agent reading
+			// "escalated after 8h" reported its reply blocked for the day about
+			// a message the next prompt delivered.
+			if autoTargeted(parsed) {
+				fmt.Printf("warning: no running session of %s carries the targeted session_id — this reply goes peer-level, in full, to whichever conversation prompts next\n", m.To)
+				break
 			}
-		case !ms.AnyLiveTitled(title, now, grace):
-			fmt.Printf("warning: no live session of %s is titled %q — message will wait, escalated after %dh\n",
+			fmt.Printf("warning: no running session of %s carries the targeted session_id — message will wait, escalated after %dh (metadata only)\n", m.To, hours)
+		case parsed.SessionID == "" && !anyTitled(title):
+			fmt.Printf("warning: no running session of %s is titled %q — message will wait, escalated after %dh (metadata only)\n",
 				m.To, truncRunes(title, 64), hours)
 		}
 	}

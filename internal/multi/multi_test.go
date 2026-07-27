@@ -30,16 +30,12 @@ func TestHeartbeatTracksRenames(t *testing.T) {
 	}
 }
 
-func TestLiveTitlesAndAnyLiveTitled(t *testing.T) {
+func TestAnyLiveTitled(t *testing.T) {
 	s := newState()
 	s.Heartbeat("a1234567", "dev", 1000)
 	s.Heartbeat("b1234567", "seo", 1000)
 	s.Heartbeat("c1234567", "", 1000)   // anonymous
 	s.Heartbeat("d1234567", "dev", 100) // stale duplicate title
-	titles, anon := s.LiveTitles(1000, 60)
-	if len(titles) != 2 || anon != 1 {
-		t.Errorf("LiveTitles = %v anon=%d, want 2 titles + 1 anonymous", titles, anon)
-	}
 	if !s.AnyLiveTitled("seo", 1000, 60) || s.AnyLiveTitled("ghost", 1000, 60) {
 		t.Error("AnyLiveTitled wrong")
 	}

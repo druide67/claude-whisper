@@ -2,19 +2,21 @@ package cmd
 
 import (
 	"fmt"
-	"github.com/druide67/claude-whisper/internal/multi"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/druide67/claude-whisper/internal/multi"
 	"github.com/druide67/claude-whisper/internal/store"
 )
 
 // List implements: whisper list [--sessions]. Shows each peer with its pending
 // inbox count and its cwd (local) or transport type (remote). --sessions adds
-// each peer's live sessions with their titles (the addressable identities) —
-// anonymous sessions are called out: they cannot be targeted with -s.
+// each peer's sessions with their titles (the addressable identities) —
+// anonymous sessions are called out (they cannot be targeted with -s), and so
+// are the ones whose window is closed.
 func List(args []string) int {
 	showSessions := false
 	for _, a := range args {
@@ -47,16 +49,80 @@ func List(args []string) int {
 		fmt.Printf("%-24s %3d pending   %s\n", id, pendingCount(p, id), loc)
 		if showSessions {
 			ms := multi.Load(p.MultiState(id))
-			titles, anonymous := ms.LiveTitles(now, grace)
-			for _, t := range titles {
-				fmt.Printf("    └ session %q\n", t)
+			titled, anonymous, anonClosed := listedSessions(ms, now, grace)
+			for _, s := range titled {
+				if s.running {
+					fmt.Printf("    └ session %q\n", s.title)
+					continue
+				}
+				fmt.Printf("    └ session %q — CLOSED window (heartbeat only, no live process): -s will not reach it\n", s.title)
 			}
 			if anonymous > 0 {
-				fmt.Printf("    └ %d anonymous session(s) — not targetable (rename in the UI to address)\n", anonymous)
+				closed := ""
+				if anonClosed > 0 {
+					closed = fmt.Sprintf(", %d of them closed", anonClosed)
+				}
+				fmt.Printf("    └ %d anonymous session(s)%s — not targetable (rename in the UI to address)\n", anonymous, closed)
 			}
 		}
 	}
 	return 0
+}
+
+// listedSession is one addressable identity as `--sessions` shows it: the title
+// and whether a Claude Code process still holds it.
+type listedSession struct {
+	title   string
+	running bool
+}
+
+// listedSessions summarizes one peer's sessions for the discovery command:
+// titles (sorted — map order must not leak into output), each flagged with
+// whether it can still be reached, plus the anonymous count and how many of
+// those are closed.
+//
+// Discovery and routing have to answer the SAME question. This listing was
+// built on multi.LiveTitles — the heartbeat alone, 36 h — while `send` proves a
+// live process before it believes a title is reachable (provenRunning, shared
+// with delivery). So an operator read `└ session "Ops"` here, ran
+// `whisper send -s Ops` ten seconds later, and got "no live session of … is
+// titled "Ops" — the message will wait": two opposite answers from one binary,
+// and the wrong one came from the tool the README points at for CHOOSING a
+// target.
+//
+// A closed window is MARKED, never dropped: a session that vanishes from the
+// listing is a support call ("my session is gone"), a session that carries its
+// state is an answer. Unknown stays unmarked — when no Claude Code process is
+// visible at all, provenRunning says "cannot tell" (known=false) and the
+// heartbeat is all there is, exactly as everywhere else on this bus.
+//
+// The registry is re-read per peer (provenRunning walks it): `list` is an
+// operator command, not the hook, so the few extra directory reads buy an
+// answer that matches what `send` will do.
+func listedSessions(ms *multi.State, now, grace int64) (titled []listedSession, anonymous, anonClosed int) {
+	alive, known := provenRunning(ms, now, grace)
+	byTitle := map[string]bool{}
+	for sid, e := range ms.Sessions {
+		if now-e.LastSeen > grace {
+			continue
+		}
+		running := !known || alive[sid]
+		if e.Title == "" {
+			anonymous++
+			if !running {
+				anonClosed++
+			}
+			continue
+		}
+		// Two sessions may share one title: it is reachable as soon as ONE of
+		// them is running, which is the same test routeByTitle applies.
+		byTitle[e.Title] = byTitle[e.Title] || running
+	}
+	for t, running := range byTitle {
+		titled = append(titled, listedSession{title: t, running: running})
+	}
+	sort.Slice(titled, func(i, j int) bool { return titled[i].title < titled[j].title })
+	return titled, anonymous, anonClosed
 }
 
 func pendingCount(p store.Paths, peer string) int {

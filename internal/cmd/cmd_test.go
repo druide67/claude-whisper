@@ -957,6 +957,55 @@ func TestSpoolDepositSessionValidation(t *testing.T) {
 	}
 }
 
+// The deposit reply is the ONLY channel through which a remote peer learns
+// anything about local routing, and it got both halves wrong: it judged the
+// target on the heartbeat (36 h — silent in the most frequent case there is, a
+// window closed this morning), and it announced an escalation for an address
+// that falls back peer-level IN FULL. A remote agent reported its reply blocked
+// for the day about a message the next prompt delivered.
+func TestSpoolDepositAdvisoryProvesTheTargetAndNamesTheRightFate(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "bob")
+	initPeer(t, "remote-agent")
+	fakeRegistry(t, "sessLIVE001") // the only session that owns a process
+	heartbeat(t, p, "bob", "sessLIVE001", "Live")
+	heartbeat(t, p, "bob", "sessSHUT001", "Ops") // fresh heartbeat, window closed
+
+	// An auto-addressed reply (session_id, no title) aimed at a closed window.
+	out, code := spoolDep(t, "remote-agent",
+		`{"id":"msg-1000-aa01","from":"remote-agent","to":"bob","content":"x","session_id":"sessSHUT001"}`)
+	if code != 0 {
+		t.Fatalf("a valid deposit must succeed: %q", out)
+	}
+	if !strings.Contains(out, "warning") {
+		t.Errorf("a heartbeat is not an open window — the sender must be told, got %q", out)
+	}
+	if strings.Contains(out, "escalated") || !strings.Contains(out, "peer-level, in full") {
+		t.Errorf("an automatic id address falls back peer-level in full, it is never escalated: %q", out)
+	}
+
+	// Same address, a session that really is running: nothing to warn about.
+	out, code = spoolDep(t, "remote-agent",
+		`{"id":"msg-1000-aa02","from":"remote-agent","to":"bob","content":"x","session_id":"sessLIVE001"}`)
+	if code != 0 || strings.Contains(out, "warning") {
+		t.Errorf("a running target must be confirmed silently, got %q", out)
+	}
+
+	// A title carried only by a closed window is not a route either — and that
+	// one really does escalate, metadata only: the address was explicit.
+	out, code = spoolDep(t, "remote-agent",
+		`{"id":"msg-1000-aa03","from":"remote-agent","to":"bob","content":"x","session":"Ops"}`)
+	if code != 0 {
+		t.Fatalf("a valid deposit must succeed: %q", out)
+	}
+	if !strings.Contains(out, "warning") || !strings.Contains(out, `"Ops"`) {
+		t.Errorf("a title whose only carrier is closed must be advised, got %q", out)
+	}
+	if !strings.Contains(out, "escalated") {
+		t.Errorf("an explicit title address keeps its metadata-only escalation: %q", out)
+	}
+}
+
 func TestSpoolDepositIdempotentOnArchivedId(t *testing.T) {
 	p := sandbox(t)
 	initPeer(t, "alice")
@@ -1763,6 +1812,10 @@ func TestSpoolDepositSenderIdentityValidation(t *testing.T) {
 	p := sandbox(t)
 	bobProj := initPeer(t, "bob")
 	initPeer(t, "remote-agent")
+	// The routing advisory judges the target on a live process, not on its
+	// heartbeat: pin the native registry so the suite does not depend on which
+	// conversations happen to be open on the machine running it.
+	fakeRegistry(t, "sessBOB01")
 
 	for name, payload := range map[string]string{
 		"short from_session_id":     `{"id":"msg-1-aa","from":"remote-agent","to":"bob","content":"x","from_session_id":"no"}`,

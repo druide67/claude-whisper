@@ -218,6 +218,32 @@ func TestWakeWaitDoesNotArmOnASingleShotRun(t *testing.T) {
 	}
 }
 
+// Three more entrypoints the shipped binary carries and groups itself (read out
+// of Claude Code 2.1.220 on 27/07/2026): `bench` sits with the SDK values in the
+// non-interactive test, and everything starting with `claude-coworker` is
+// grouped with `local-agent`. They fell through to the unknown branch and cost
+// the operator a wake-unknown-surface sentinel for normal operation — a
+// fail-loud channel that cries wolf is a channel nobody reads.
+func TestWakeWaitIsSilentOnAKnownHeadlessHarness(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "mail for a harness"}) })
+	t.Setenv("WHISPER_WAKE_TTL", "2")
+
+	for _, ep := range []string{"bench", "claude-coworker", "claude-coworker-terminal"} {
+		t.Setenv("CLAUDE_CODE_ENTRYPOINT", ep)
+		out, code := captureStderr(t, func() int { return WakeWait([]string{"bob"}) })
+		if code != 0 || out != "" {
+			t.Errorf("%s has no next turn to wake: code=%d stderr=%q", ep, code, out)
+		}
+	}
+	if keys := sentinelKeys(p, "wake-unknown-surface"); len(keys) != 0 {
+		t.Errorf("a documented headless entrypoint must not raise a sentinel, got %v", keys)
+	}
+}
+
 // An entrypoint the allowlist has not learned about gets no wake either — but
 // silently losing a feature is how a mechanism dies unnoticed, so it says so.
 func TestWakeWaitWarnsOnAnUnknownSurface(t *testing.T) {
