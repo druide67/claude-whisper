@@ -150,24 +150,237 @@ func TestWakeIgnoresSessionsWhoseProcessIsGone(t *testing.T) {
 	}
 }
 
-// Every turn ends with a new Stop, so a message the delivery path does not
-// consume would be announced again at every turn — a wake loop with a token
-// bill and nobody at the keyboard.
-func TestWakeAnnouncesAMessageOnlyOncePerSession(t *testing.T) {
+// …and the same must hold when the native registry does not cover this surface
+// at all. It used to fall back to raw heartbeats there, so any peer that had
+// seen two conversations since yesterday looked permanently crowded and never
+// got a single wake-up — while `wake status` and doctor both reported the
+// mechanism ARMED and the sentinel claimed several sessions were running.
+func TestWakeCountsProcessesNotHeartbeatsWhenTheRegistryIsBlind(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	fakeRegistry(t) // registry readable but empty: it does not know us
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	heartbeat(t, p, "bob", testSID, "mine")
+	heartbeat(t, p, "bob", otherSID, "closed an hour ago")
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "hello"}) })
+
+	if _, code := armWatcher(t, "bob"); code != 2 {
+		t.Fatalf("a heartbeat is not a running window — the only live session must be woken (got %d)", code)
+	}
+
+	// With a watcher really holding the other session's lock, the peer IS
+	// crowded, and the sentinel must say which oracle counted.
+	release, free := store.TryLock(filepath.Join(wakeDir(p), otherSID))
+	if !free {
+		t.Fatal("the sibling lock must be free in a fresh sandbox")
+	}
+	defer release()
+	if err := store.AtomicWriteJSON(watcherRecordPath(p, otherSID), watcherRecord{
+		PID: os.Getpid(), SID: otherSID, Peer: "bob", Started: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WHISPER_WAKE_RETRY", "1") // the first message is settled: announced once
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "and who is THIS for?"}) })
+	if _, code := armWatcher(t, "bob"); code == 2 {
+		t.Error("two live watchers on one peer is the coin toss the refusal exists for")
+	}
+	b, err := os.ReadFile(filepath.Join(p.Warnings(), "wake-ambiguous-bob.warn"))
+	if err != nil {
+		t.Fatalf("the refusal must be on the record: %v", err)
+	}
+	if !strings.Contains(string(b), "live watcher locks") {
+		t.Errorf("the sentinel must say how it counted, or it sends its reader hunting for windows that are closed: %s", b)
+	}
+}
+
+// A sentinel that only its author can clear outlives its condition forever: a
+// watcher dies on TTL or on a closed window, and doctor plus the menu-bar app
+// nag about a state nobody can resolve. That is what cost the sentinels their
+// credibility in July.
+func TestAnyLaterWatcherClearsTheAmbiguitySentinel(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	fakeRegistry(t, testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	stale := filepath.Join(p.Warnings(), "wake-ambiguous-bob.warn")
+	if err := os.MkdirAll(p.Warnings(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, []byte(`{"kind":"wake-ambiguous"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh watcher, an empty inbox: the condition is plainly gone.
+	if _, code := armWatcher(t, "bob"); code != 0 {
+		t.Fatal("empty inbox, no wake")
+	}
+
+	if fileExists(stale) {
+		t.Error("a watcher that finds nothing ambiguous must clear the sentinel, whoever wrote it")
+	}
+}
+
+// A session the registry cannot identify used to disable the process guard for
+// the whole TTL: the watcher survived its window by up to an hour, and the
+// README's "no process survives the conversation it belongs to" was false on
+// that path.
+func TestWakeRunsOnAShortLeashWhenItCannotIdentifyItsOwner(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	fakeRegistry(t) // nobody, including us
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "")
+	t.Setenv("WHISPER_WAKE_TTL", "60")
+	t.Setenv("WHISPER_WAKE_BLIND_TTL", "1")
+	t.Setenv("WHISPER_WAKE_POLL_MS", "50")
+
+	start := time.Now()
+	_, code := captureStderr(t, func() int { return WakeWait([]string{"bob"}) })
+
+	if code != 0 {
+		t.Fatalf("empty inbox, no wake (got %d)", code)
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("an unidentifiable owner must shorten the leash, not remove it (ran %s of a 60 s TTL)", elapsed)
+	}
+	if !fileExists(filepath.Join(p.Warnings(), "wake-no-owner-bob.warn")) {
+		t.Error("running without a process guard must be on the record")
+	}
+}
+
+// Every turn ends with a new Stop, so a message the delivery path CONSUMED must
+// never be announced again — that is a wake loop with a token bill and nobody
+// at the keyboard.
+func TestWakeNeverReAnnouncesAMessageThatWasDelivered(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	fakeRegistry(t, testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "delivered message"}) })
+
+	if _, code := armWatcher(t, "bob"); code != 2 {
+		t.Fatal("first watcher must announce the message")
+	}
+	// What the woken turn does: check-inbox journals the delivery it made.
+	appendLog(deliveryLogPath(p), map[string]any{"sid": testSID, "peer": "bob", "consume": true, "rendered": 1})
+
+	out, code := armWatcher(t, "bob")
+	if code == 2 {
+		t.Fatalf("a wake that worked must never be repeated: %s", out)
+	}
+}
+
+// …but a wake-up that reached NOBODY used to spend the message's only
+// announcement all the same: a watcher that outlived its window, or a surface
+// that could not be woken, journaled the wake, and that conversation was never
+// told about the message again — on any later turn, forever. The memory now
+// asks the delivery journal whether the wake worked, and retries a bounded
+// number of times when it did not.
+func TestWakeRetriesAnAnnouncementThatNoDeliveryFollowed(t *testing.T) {
 	sandbox(t)
 	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
 	fakeRegistry(t, testSID)
 	proj := initPeer(t, "bob")
 	t.Chdir(proj)
-	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "stuck message"}) })
+	t.Setenv("WHISPER_WAKE_RETRY", "2")
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "wake into the void"}) })
 
 	if _, code := armWatcher(t, "bob"); code != 2 {
 		t.Fatal("first watcher must announce the message")
 	}
-	// The message is deliberately NOT delivered (no check-inbox in between).
+	// No delivery journaled: the exit 2 reached nobody.
+	if _, code := armWatcher(t, "bob"); code != 2 {
+		t.Fatal("a wake with no delivery behind it must get a second chance")
+	}
 	out, code := armWatcher(t, "bob")
 	if code == 2 {
-		t.Fatalf("the same message must not wake the same session twice: %s", out)
+		t.Fatalf("retry is bounded — past WHISPER_WAKE_RETRY it is doctor's problem, not a loop: %s", out)
+	}
+}
+
+// --- the wake budget ----------------------------------------------------------
+
+// Autonomous wake removed the last brake on the reply path: `send`
+// auto-addresses every reply to the session that asked, a session-addressed
+// message wakes unconditionally (it must — that is what addressing means), and
+// the pair circuit breaker only throttles. Measured at the default settings:
+// ~1 message every 30 s, indefinitely, i.e. ~2900 model turns a day with nobody
+// at the keyboard.
+func TestWakeStopsAtTheHourlyBudget(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	fakeRegistry(t, testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	t.Setenv("WHISPER_WAKE_BUDGET", "2")
+	for i := 0; i < 3; i++ {
+		capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "ping " + strconv.Itoa(i)}) })
+		armWatcher(t, "bob")
+	}
+
+	out, code := armWatcher(t, "bob")
+
+	if code == 2 {
+		t.Fatalf("the hourly budget must refuse the wake past its limit: %s", out)
+	}
+	if !fileExists(filepath.Join(p.Warnings(), "wake-budget-"+testSID+".warn")) {
+		t.Error("spending the budget must be on the record")
+	}
+	if countInbox(p, "bob") == 0 {
+		t.Error("refusing to wake must leave the mail pending for passive delivery")
+	}
+}
+
+// The hourly budget is a throttle: it reopens as the window slides, and a
+// runaway that throttles itself to a message every 30 s still runs all night.
+// The daily trip is the brake — it does NOT reopen.
+func TestWakeHardTripLocksTheSessionUntilAHumanClearsIt(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	fakeRegistry(t, testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	t.Setenv("WHISPER_WAKE_TRIP", "2")
+	for i := 0; i < 2; i++ {
+		capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "ping " + strconv.Itoa(i)}) })
+		armWatcher(t, "bob")
+	}
+
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "one more"}) })
+	if _, code := armWatcher(t, "bob"); code == 2 {
+		t.Fatal("past the daily trip the session must be locked out")
+	}
+	if !fileExists(wakeTripPath(p, testSID)) {
+		t.Fatal("the trip must be a plain file a human can remove with rm")
+	}
+	if !fileExists(filepath.Join(p.Warnings(), "wake-tripped-"+testSID+".warn")) {
+		t.Error("a locked-out session must be visible to doctor and the menu-bar app")
+	}
+
+	// Raising the limit must NOT be enough: the whole point is that a human
+	// acknowledges the runaway before it can start again.
+	t.Setenv("WHISPER_WAKE_TRIP", "500")
+	if _, code := armWatcher(t, "bob"); code == 2 {
+		t.Error("the trip must survive a wider limit — only a human clears it")
+	}
+
+	status, _ := capture(t, "", func() int { return Wake([]string{"status"}) })
+	if !strings.Contains(status, "LOCKED OUT") {
+		t.Errorf("wake status must name the locked-out session: %s", status)
+	}
+	if _, code := capture(t, "", func() int { return Wake([]string{"reset", testSID}) }); code != 0 {
+		t.Fatal("wake reset must clear the trip")
+	}
+	if fileExists(wakeTripPath(p, testSID)) || fileExists(filepath.Join(p.Warnings(), "wake-tripped-"+testSID+".warn")) {
+		t.Error("reset must remove both the trip file and its sentinel")
+	}
+	if _, code := armWatcher(t, "bob"); code != 2 {
+		t.Error("after the reset the session must wake again")
 	}
 }
 
@@ -451,8 +664,8 @@ func TestInitInstallsBothHooksAndStaysIdempotent(t *testing.T) {
 	t.Setenv("WHISPER_DIR", filepath.Join(home, ".claude-whisper"))
 	proj := t.TempDir()
 
-	capture(t, "", func() int { return Init([]string{"bob", proj}) })
-	capture(t, "", func() int { return Init([]string{"bob", proj}) }) // twice: no duplicates
+	capture(t, "", func() int { return Init([]string{"bob", proj, "--wake"}) })
+	capture(t, "", func() int { return Init([]string{"bob", proj, "--wake"}) }) // twice: no duplicates
 
 	ups, stop := readHooks(t, filepath.Join(home, ".claude", "settings.json"))
 	if len(ups) != 1 || !strings.HasSuffix(ups[0], " check-inbox") {
@@ -474,7 +687,7 @@ func TestInitStopHookCarriesTheAsyncRewakeContract(t *testing.T) {
 	t.Setenv("WHISPER_DIR", filepath.Join(home, ".claude-whisper"))
 	t.Setenv("WHISPER_WAKE_TTL", "1200")
 
-	capture(t, "", func() int { return Init([]string{"bob", t.TempDir()}) })
+	capture(t, "", func() int { return Init([]string{"bob", t.TempDir(), "--wake"}) })
 
 	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
 	if err != nil {
@@ -501,19 +714,183 @@ func TestInitStopHookCarriesTheAsyncRewakeContract(t *testing.T) {
 	}
 }
 
-func TestInitNoWakeSkipsTheStopHook(t *testing.T) {
+// Autonomous wake is opt-in. settings.json is USER scope, so installing the
+// Stop hook while initialising one new project would arm the mechanism for
+// every session of every project on the machine — `claude -p` cron jobs
+// included — and it makes the model spend a turn with nobody at the keyboard.
+// That is asked for, not inherited from an unrelated `init`.
+func TestInitLeavesTheWakeHookAloneUnlessAsked(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("WHISPER_DIR", filepath.Join(home, ".claude-whisper"))
 
-	capture(t, "", func() int { return Init([]string{"bob", t.TempDir(), "--no-wake"}) })
+	out, _ := capture(t, "", func() int { return Init([]string{"bob", t.TempDir()}) })
 
 	ups, stop := readHooks(t, filepath.Join(home, ".claude", "settings.json"))
 	if len(ups) != 1 {
 		t.Errorf("delivery hook must still be installed: %v", ups)
 	}
 	if len(stop) != 0 {
-		t.Errorf("--no-wake must leave the Stop event alone: %v", stop)
+		t.Errorf("autonomous wake must be opt-in: %v", stop)
+	}
+	if !strings.Contains(out, "--wake") {
+		t.Errorf("init must say how to opt in: %s", out)
+	}
+
+	// The old spelling still means what it said.
+	capture(t, "", func() int { return Init([]string{"bob", t.TempDir(), "--no-wake"}) })
+	if _, stop := readHooks(t, filepath.Join(home, ".claude", "settings.json")); len(stop) != 0 {
+		t.Errorf("--no-wake must still leave the Stop event alone: %v", stop)
+	}
+}
+
+// --- hooks that are registered but inert -------------------------------------
+
+// A hook line that names the right subcommand and points at a binary that is
+// gone: the bus is mute, `whisper init` cannot repair it (upsertHook refuses to
+// touch an event another binary owns), and doctor used to print a green tick.
+// The first real sign was a stale last_seen, a week later.
+func TestDoctorFailsAHookWhoseBinaryIsGone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WHISPER_DIR", filepath.Join(home, ".claude-whisper"))
+	p := store.New()
+	writeSettings(t, home, `{"hooks":{
+		"UserPromptSubmit":[{"matcher":"","hooks":[{"type":"command","command":"`+home+`/gone/whisper check-inbox"}]}]}}`)
+
+	out, code := capture(t, "", func() int { return Doctor(nil) })
+
+	if !strings.Contains(out, "binary that does not exist") {
+		t.Errorf("doctor must refuse to call a hook installed when its binary is gone: %s", out)
+	}
+	if code == 0 {
+		t.Error("a mute delivery path is critical")
+	}
+	if !fileExists(filepath.Join(p.Warnings(), "hook-binary-missing-UserPromptSubmit.warn")) {
+		t.Error("the menu-bar app needs a sentinel for this one")
+	}
+}
+
+// asyncRewake is the only key that turns exit code 2 into a new turn ("If true,
+// hook runs in background and wakes the model on exit code 2", hook schema
+// 2.1.211-2.1.219). A Stop hook without it runs the watcher and throws its
+// verdict away — and the POC of 26/07/2026 was run with a hand-written hook, so
+// this shape exists in the wild.
+func TestDoctorFailsAWakeHookWithoutAsyncRewake(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WHISPER_DIR", filepath.Join(home, ".claude-whisper"))
+	p := store.New()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSettings(t, home, `{"hooks":{
+		"Stop":[{"matcher":"","hooks":[{"type":"command","command":"`+self+` wake-wait","async":true}]}]}}`)
+
+	out, code := capture(t, "", func() int { return Doctor(nil) })
+
+	if !strings.Contains(out, "WITHOUT asyncRewake") {
+		t.Errorf("doctor must call out a Stop hook that cannot wake anything: %s", out)
+	}
+	if code == 0 {
+		t.Error("a wake hook that wakes nothing is critical")
+	}
+	if !fileExists(filepath.Join(p.Warnings(), "wake-hook-inert.warn")) {
+		t.Error("an inert wake hook must leave a sentinel")
+	}
+}
+
+// `doctor --fix --yes` runs unattended, and the wake hook is user scope: arming
+// a mechanism that makes the model take turns by itself, across every project
+// on the machine, must never be a side effect of a repair. Absent is the normal
+// state, so it is not a defect either.
+func TestDoctorNeitherFlagsNorInstallsAMissingWakeHook(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WHISPER_DIR", filepath.Join(home, ".claude-whisper"))
+	p := store.New()
+	proj := t.TempDir()
+	capture(t, "", func() int { return Init([]string{"bob", proj}) }) // no --wake
+	t.Chdir(proj)
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "waiting"}) })
+	fakeRegistry(t, testSID)
+	heartbeat(t, p, "bob", testSID, "reading")
+
+	out, _ := capture(t, "", func() int { return Doctor([]string{"--fix", "--yes"}) })
+
+	if _, stop := readHooks(t, filepath.Join(home, ".claude", "settings.json")); len(stop) != 0 {
+		t.Errorf("doctor --fix must never arm autonomous wake: %v", stop)
+	}
+	if !strings.Contains(out, "opt in with") {
+		t.Errorf("doctor must say how to opt in rather than treat it as a defect: %s", out)
+	}
+	if fileExists(filepath.Join(p.Warnings(), "wake-disarmed-bob.warn")) {
+		t.Error("with no wake hook there is nothing to arm — one sentinel per waiting peer would be pure noise")
+	}
+}
+
+func writeSettings(t *testing.T, home, body string) {
+	t.Helper()
+	dir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// --- lock hygiene -------------------------------------------------------------
+
+// The liveness probe used to CREATE the lock file it was testing (O_CREATE), and
+// it runs for every record on disk in doctor, `wake status` and `wake off`. In a
+// directory nothing ever purges, and that every arming watcher re-reads.
+func TestWatcherAliveProbeCreatesNothing(t *testing.T) {
+	p := sandbox(t)
+	if err := store.EnsureDir(wakeDir(p)); err != nil {
+		t.Fatal(err)
+	}
+
+	if watcherAlive(p, watcherRecord{PID: os.Getpid(), SID: otherSID, Peer: "bob"}) {
+		t.Fatal("no lock file means no watcher")
+	}
+
+	if fileExists(watcherLockPath(p, otherSID)) {
+		t.Error("probing liveness must not leave a lock file behind")
+	}
+}
+
+// A watcher holds its lock for its whole life and never deletes the file, and
+// its .json record is deleted on a clean exit — so the lock is the one artefact
+// with no owner and no reaper.
+func TestStaleLockFilesAreSweptByWakeOff(t *testing.T) {
+	p := sandbox(t)
+	if err := store.EnsureDir(wakeDir(p)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WHISPER_WAKE_TTL", "60")
+	old := watcherLockPath(p, otherSID)
+	if err := os.WriteFile(old, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Older than twice the TTL: its holder cannot still be running.
+	past := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	fresh := watcherLockPath(p, testSID)
+	if err := os.WriteFile(fresh, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	capture(t, "", func() int { return Wake([]string{"off"}) })
+
+	if fileExists(old) {
+		t.Error("a lock file older than any possible watcher must be swept")
+	}
+	if !fileExists(fresh) {
+		t.Error("a lock young enough to still be held must be left alone")
 	}
 }
 

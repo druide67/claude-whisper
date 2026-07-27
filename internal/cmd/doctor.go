@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -333,20 +334,42 @@ func (d *doctorRun) checkPerm(path, want string, critIfMissing bool) {
 }
 
 func (d *doctorRun) checkHook() {
-	settings, cmdLine, state := hookState(d.p, "UserPromptSubmit", "check-inbox")
-	switch state {
-	case hookSkipped:
+	h := hookState(d.p, "UserPromptSubmit", "check-inbox")
+	switch {
+	case h.state == hookSkipped:
 		d.emitOK("skipped (custom WHISPER_DIR)")
-	case hookNoSettings:
-		d.emitWarn("%s not found", settings)
-	case hookPresent:
-		d.emitOK("delivery hook installed: %s", cmdLine)
+	case h.state == hookNoSettings:
+		d.emitWarn("%s not found", h.settings)
+	case h.state == hookPresent && !h.binaryOK:
+		d.reportDeadHookBinary("UserPromptSubmit", h,
+			"NOTHING is delivered — inboxes fill up and the only later sign is a stale last_seen")
+	case h.state == hookPresent:
+		warn.Clear(d.p, "hook-binary-missing", "UserPromptSubmit")
+		d.emitOK("delivery hook installed: %s", h.command)
 	default:
-		d.emitCrit("delivery hook (UserPromptSubmit → check-inbox) missing in %s", settings)
+		warn.Clear(d.p, "hook-binary-missing", "UserPromptSubmit")
+		d.emitCrit("delivery hook (UserPromptSubmit → check-inbox) missing in %s", h.settings)
 		if d.confirm("install the UserPromptSubmit hook") {
 			d.applyHookInstall(installHook(d.p))
 		}
 	}
+}
+
+// reportDeadHookBinary is the check that used to be missing: a hook line that
+// names the right subcommand but points at a binary that is gone. `whisper
+// init` cannot repair it either — upsertHook refuses to add a second hook for
+// an event another binary already owns — so the fix has to be spelled out, and
+// it leaves a sentinel because the menu-bar app is often what an operator looks
+// at first.
+func (d *doctorRun) reportDeadHookBinary(event string, h hookInfo, consequence string) {
+	d.emitCrit("%s hook points at a binary that does not exist: %s", event, collapseHome(h.binary))
+	d.info("registered: %s", h.command)
+	d.info("%s", consequence)
+	d.info("fix: remove that %s hook from %s, then re-run `whisper init` from the binary you actually use", event, h.settings)
+	_ = warn.Write(d.p, "hook-binary-missing", event, map[string]any{
+		"event": event, "command": h.command, "binary": h.binary,
+		"reason": "a hook is registered for this event but its executable is missing — the hook is declared, doctor used to call it installed, and nothing runs",
+	})
 }
 
 // applyHookInstall records the outcome of an attempted hook install. The status
@@ -378,22 +401,58 @@ func (d *doctorRun) checkWake(pf *store.PeersFile, peersExist bool) {
 	// Only the REGISTRATION depends on settings.json; the watchers and the
 	// journals below are audited whatever the root is (a custom WHISPER_DIR is a
 	// second bus, not a reason to stop looking at it).
-	settings, cmdLine, state := hookState(p, "Stop", "wake-wait")
+	h := hookState(p, "Stop", "wake-wait")
 	switch {
-	case state == hookSkipped:
+	case h.state == hookSkipped:
 		d.emitOK("hook registration: skipped (custom WHISPER_DIR)")
-	case state == hookNoSettings:
-		d.emitWarn("%s not found", settings)
-	case state == hookPresent:
-		d.emitOK("wake hook installed: %s", cmdLine)
-	case disarmed:
-		// Not a defect while the operator has deliberately turned it off.
-		d.emitWarn("wake hook (Stop → wake-wait) not installed")
+	case h.state == hookNoSettings:
+		d.emitWarn("%s not found", h.settings)
+	case h.state == hookPresent && !h.binaryOK:
+		d.reportDeadHookBinary("Stop", h, "no conversation is ever woken, and the wake journal stays empty — which reads exactly like a quiet bus")
+	case h.state == hookPresent && !h.asyncRewake:
+		// asyncRewake is the only key that turns exit code 2 into a new turn
+		// ("If true, hook runs in background and wakes the model on exit code 2",
+		// hook schema, 2.1.211-2.1.219). A Stop hook without it runs the watcher
+		// and throws its verdict away.
+		warn.Clear(p, "hook-binary-missing", "Stop")
+		d.emitCrit("wake hook registered WITHOUT asyncRewake — exit code 2 wakes nobody: %s", h.command)
+		d.info("fix: add \"async\": true and \"asyncRewake\": true to that Stop hook in %s", h.settings)
+		_ = warn.Write(p, "wake-hook-inert", "", map[string]any{
+			"command": h.command, "async": h.async, "asyncRewake": h.asyncRewake,
+			"reason": "the Stop hook runs wake-wait but does not declare asyncRewake, so its exit code 2 starts no turn",
+		})
+	case h.state == hookPresent && !h.async:
+		// async is implied by asyncRewake on an interactive session, but the
+		// platform only backgrounds the hook when the session is interactive or
+		// has streaming input: on single-shot `claude -p` asyncRewake degrades to
+		// a SYNCHRONOUS Stop hook (documented by the first-party
+		// security-guidance plugin, re-read 27/07/2026). Declaring async makes
+		// the shape explicit on every surface.
+		warn.Clear(p, "hook-binary-missing", "Stop")
+		warn.Clear(p, "wake-hook-inert", "")
+		d.emitWarn("wake hook has asyncRewake but not async: %s", h.command)
+		d.info("on a non-interactive run (claude -p) asyncRewake degrades to a SYNCHRONOUS Stop hook, which would block the end of the run")
+	case h.state == hookPresent:
+		warn.Clear(p, "hook-binary-missing", "Stop")
+		warn.Clear(p, "wake-hook-inert", "")
+		d.emitOK("wake hook installed: %s", h.command)
 	default:
-		d.emitWarn("wake hook (Stop → wake-wait) missing in %s — mail waits for the next prompt", settings)
-		if d.confirm("install the Stop hook") {
-			d.applyHookInstall(installWakeHook(p))
-		}
+		// NOT a defect, and deliberately not offered as a fix. Autonomous wake is
+		// opt-in, the hook is user scope, and `doctor --fix --yes` runs unattended:
+		// arming a mechanism that makes the model take turns by itself, across
+		// every project on the machine, must never be a side effect of a repair.
+		d.info("wake hook not installed — mail waits for the next prompt (opt in with: whisper init <peer> --wake)")
+	}
+	// Nothing can be armed without the hook, so none of the "nobody is watching"
+	// checks below mean anything: they would raise one sentinel per peer holding
+	// mail, forever, about a state the operator chose.
+	hookUsable := h.state == hookPresent || h.state == hookSkipped
+
+	// Sessions locked out by the hard wake budget. The trip does not expire on
+	// purpose, so it has to be reported until a human clears it.
+	for _, sid := range wakeTripped(p) {
+		d.emitWarn("session %s is LOCKED OUT of autonomous wake (hard wake budget spent)", shortSID(sid))
+		d.info("clear it when you know why: whisper wake reset %s", sid)
 	}
 
 	// Armed watchers, and the records of watchers that are gone. A record left
@@ -425,6 +484,18 @@ func (d *doctorRun) checkWake(pf *store.PeersFile, peersExist bool) {
 		d.emitOK("watcher armed for: %s", strings.Join(peers, ", "))
 	} else if orphans == 0 {
 		d.info("no watcher armed right now (one arms at the end of each conversation turn)")
+	}
+
+	// Lock files whose watcher died long ago. Nothing else reaps them, and
+	// state/wake/ is re-read in full at the end of every turn.
+	if n := staleWakeLocks(p); n > 0 {
+		d.emitWarn("%d stale lock file(s) in %s (no watcher can still hold them)", n, wakeDir(p))
+		if d.confirm(fmt.Sprintf("remove %d stale lock file(s)", n)) {
+			if removed := sweepWakeLocks(p); removed > 0 {
+				d.fixedCount++
+				d.info("→ fixed (%d removed)", removed)
+			}
+		}
 	}
 
 	// Requested wake-ups vs deliveries that followed them.
@@ -462,7 +533,12 @@ func (d *doctorRun) checkWake(pf *store.PeersFile, peersExist bool) {
 
 	// Peers holding mail for a RUNNING session with no watcher armed: mail that
 	// could have been delivered in seconds is waiting for a human instead.
-	if !peersExist {
+	if !peersExist || !hookUsable {
+		if !hookUsable {
+			for _, id := range sentinelKeys(p, "wake-disarmed") {
+				warn.Clear(p, "wake-disarmed", id)
+			}
+		}
 		return
 	}
 	running := runningSessions()
@@ -510,39 +586,119 @@ const (
 	hookSkipped // custom WHISPER_DIR: not our settings.json to judge
 )
 
+// hookInfo is everything doctor needs to judge one registered hook. A command
+// line alone is not enough: a hook can name the right subcommand and still be
+// inert.
+type hookInfo struct {
+	settings    string
+	command     string // the whole command line, as registered
+	binary      string // the executable it starts with, resolved
+	binaryOK    bool   // …and it exists
+	async       bool
+	asyncRewake bool
+	state       hookPresence
+}
+
 // hookState reports whether ~/.claude/settings.json registers this whisper
-// subcommand under an event.
+// subcommand under an event, and whether that registration can actually work.
 //
 // It parses the hook entries instead of substring-matching the file: the name of
 // a subcommand appearing in an unrelated key (an env var, a permission rule,
 // another hook's argument) must not pass for an installed hook.
-func hookState(p store.Paths, event, sub string) (settings, command string, state hookPresence) {
+//
+// It also reads the keys AROUND the command, because two green-but-dead states
+// were reachable before (both found 26-27/07/2026):
+//   - the command names a binary that no longer exists (go install elsewhere,
+//     then remove the old path). Since upsertHook refuses to install when
+//     another binary already owns the event, `whisper init` fixes nothing and
+//     doctor reported "✅ delivery hook installed" while the bus was mute. The
+//     first sign was a stale last_seen, a week later.
+//   - the Stop hook is registered without `asyncRewake`, which is the ONLY key
+//     that turns exit code 2 into a new turn. Without it the hook does not wake
+//     anything, and without `async` it blocks the end of every turn instead.
+func hookState(p store.Paths, event, sub string) hookInfo {
 	home, _ := os.UserHomeDir()
 	if p.Root != filepath.Join(home, ".claude-whisper") {
-		return "", "", hookSkipped
+		return hookInfo{state: hookSkipped}
 	}
-	settings = filepath.Join(home, ".claude", "settings.json")
-	b, err := os.ReadFile(settings)
+	info := hookInfo{settings: filepath.Join(home, ".claude", "settings.json"), state: hookMissing}
+	b, err := os.ReadFile(info.settings)
 	if err != nil {
-		return settings, "", hookNoSettings
+		info.state = hookNoSettings
+		return info
 	}
 	var root struct {
 		Hooks map[string][]struct {
-			Hooks []struct {
-				Command string `json:"command"`
-			} `json:"hooks"`
+			Hooks []map[string]any `json:"hooks"`
 		} `json:"hooks"`
 	}
-	if json.Unmarshal(b, &root) == nil {
-		for _, entry := range root.Hooks[event] {
-			for _, h := range entry.Hooks {
-				if hookRuns(h.Command, sub) {
-					return settings, h.Command, hookPresent
-				}
+	if json.Unmarshal(b, &root) != nil {
+		return info
+	}
+	for _, entry := range root.Hooks[event] {
+		for _, h := range entry.Hooks {
+			command, _ := h["command"].(string)
+			if !hookRuns(command, sub) {
+				continue
 			}
+			info.state = hookPresent
+			info.command = command
+			info.async, _ = h["async"].(bool)
+			info.asyncRewake, _ = h["asyncRewake"].(bool)
+			info.binary = hookBinary(command)
+			info.binaryOK = hookBinaryExists(info.binary)
+			return info
 		}
 	}
-	return settings, "", hookMissing
+	return info
+}
+
+// hookBinary extracts the executable a hook command line starts with, honouring
+// one level of quoting (plugin hooks are written as `bash "${ROOT}/x.sh"`) and
+// expanding a leading ~.
+func hookBinary(command string) string {
+	s := strings.TrimSpace(command)
+	if s == "" {
+		return ""
+	}
+	var bin string
+	if q := s[0]; q == '"' || q == '\'' {
+		if end := strings.IndexByte(s[1:], q); end >= 0 {
+			bin = s[1 : 1+end]
+		} else {
+			bin = s[1:]
+		}
+	} else {
+		bin = strings.Fields(s)[0]
+	}
+	if strings.HasPrefix(bin, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			bin = filepath.Join(home, bin[2:])
+		}
+	}
+	return bin
+}
+
+// hookBinaryExists reports whether the hook's executable is there. A bare name
+// is looked up on PATH — but the PATH doctor runs with is not necessarily the
+// one the hook runs with, so a bare name that resolves nowhere is reported as
+// missing rather than assumed fine: a false alarm costs a line of output, a
+// missed one costs every message.
+func hookBinaryExists(bin string) bool {
+	if bin == "" {
+		return false
+	}
+	// Claude Code expands ${CLAUDE_PROJECT_DIR} and friends when it runs the
+	// hook; we cannot, and crying wolf about a path we simply failed to resolve
+	// is how a critical stops being read.
+	if strings.Contains(bin, "${") || strings.Contains(bin, "$(") {
+		return true
+	}
+	if strings.ContainsRune(bin, filepath.Separator) {
+		return fileExists(bin)
+	}
+	_, err := exec.LookPath(bin)
+	return err == nil
 }
 
 func (d *doctorRun) inboxDirs() []string {

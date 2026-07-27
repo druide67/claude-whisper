@@ -17,16 +17,23 @@ var transportTypeRe = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // Init implements:
 //
-//	whisper init <peer-id> [project-dir] [--no-wake]
+//	whisper init <peer-id> [project-dir] [--wake]
 //	whisper init <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
 //
 // Local mode registers a project peer (peers.json + inbox + .whisper-peer) and
-// installs the two hooks in ~/.claude/settings.json: UserPromptSubmit (delivery)
-// and Stop (autonomous wake, unless --no-wake). Transport mode registers a
-// remote peer (pointer only, no cwd, no hook) whose inbox is drained by
-// `whisper spool-server` over SSH.
+// installs the delivery hook (UserPromptSubmit) in ~/.claude/settings.json.
+// Transport mode registers a remote peer (pointer only, no cwd, no hook) whose
+// inbox is drained by `whisper spool-server` over SSH.
+//
+// Autonomous wake (the Stop hook) is OPT-IN, `--wake`. It was briefly the
+// default and that was wrong twice over: settings.json is USER scope, so an
+// init run in one new project would have armed the mechanism for every session
+// of every project on the machine, `claude -p` cron jobs included; and the
+// mechanism makes the model take a turn — spending quota, running tools — with
+// nobody at the keyboard. Something that acts on its own is asked for
+// explicitly, per machine, once.
 func Init(args []string) int {
-	const usage = "Usage: whisper init <peer-id> [project-dir] [--no-wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]"
+	const usage = "Usage: whisper init <peer-id> [project-dir] [--wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]"
 	if len(args) == 0 {
 		return errf(1, usage)
 	}
@@ -40,12 +47,16 @@ func Init(args []string) int {
 	}
 
 	var transportType, sshAlias, keyPath, projectDir string
-	noWake := false
+	wake := false
 	rest := args[1:]
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
+		case "--wake":
+			wake = true
 		case "--no-wake":
-			noWake = true
+			// Still accepted: it was the documented spelling while the hook was
+			// installed by default, and it still means the same thing.
+			wake = false
 		case "--transport":
 			if i+1 >= len(rest) || isFlag(rest[i+1]) {
 				return errf(1, "Error: --transport needs a type")
@@ -109,8 +120,8 @@ func Init(args []string) int {
 	}
 
 	hookStatus := installHook(p)
-	wakeStatusLine := "not installed (--no-wake)"
-	if !noWake {
+	wakeStatusLine := "not installed (opt-in)"
+	if wake {
 		wakeStatusLine = installWakeHook(p)
 	}
 
@@ -118,9 +129,21 @@ func Init(args []string) int {
 	fmt.Printf("   Project: %s\n", collapseHome(projectDir))
 	fmt.Printf("   Delivery hook (UserPromptSubmit): %s\n", hookStatus)
 	fmt.Printf("   Wake hook (Stop): %s\n", wakeStatusLine)
-	if !noWake {
+	// Only claim it is armed when the hook was really written: upsertHook
+	// declines for several good reasons (unparseable settings, another binary
+	// already owning the event), and announcing an armed mechanism that is not
+	// there is how the wake path stayed invisibly dead before.
+	switch {
+	case wake && (wakeStatusLine == "installed" || wakeStatusLine == "already configured"):
 		fmt.Println("   → Autonomous wake is armed: a message arriving between two prompts wakes")
-		fmt.Println("     this conversation instead of waiting for one. Disable: whisper wake off")
+		fmt.Println("     this conversation instead of waiting for one. Kill switch: whisper wake off")
+		fmt.Println("     It is USER scope: every project on this machine is covered.")
+	case wake:
+		fmt.Println("   → Autonomous wake was requested but NOT installed (see above) — mail still")
+		fmt.Println("     waits for your next prompt. Check with: whisper doctor")
+	default:
+		fmt.Println("   → Mail is delivered at your next prompt. To have a conversation wake up on")
+		fmt.Println("     its own instead: whisper init " + peer + " --wake  (user scope, every project)")
 	}
 	return 0
 }

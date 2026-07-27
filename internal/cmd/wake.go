@@ -27,7 +27,7 @@ import (
 // staring at a runaway wake loop must not have to trust the binary that
 // produced it.
 func Wake(args []string) int {
-	const usage = "Usage: whisper wake [on|off|status]"
+	const usage = "Usage: whisper wake [on|off|status|reset [<session-id>|--all]]"
 	sub := "status"
 	if len(args) > 0 {
 		sub = args[0]
@@ -40,6 +40,8 @@ func Wake(args []string) int {
 		return wakeOff(p)
 	case "status":
 		return wakeStatus(p)
+	case "reset":
+		return wakeReset(p, args[1:])
 	case "-h", "--help":
 		fmt.Println(usage)
 		return 0
@@ -86,6 +88,7 @@ func wakeOff(p store.Paths) int {
 		}
 		_ = os.Remove(r.path)
 	}
+	locks := sweepWakeLocks(p)
 	fmt.Println("🛑 Autonomous wake DISARMED.")
 	fmt.Printf("   Marker: %s\n", off)
 	if killed > 0 {
@@ -94,10 +97,20 @@ func wakeOff(p store.Paths) int {
 	if stale > 0 {
 		fmt.Printf("   Stale records cleaned: %d (watcher already gone)\n", stale)
 	}
+	if locks > 0 {
+		fmt.Printf("   Stale lock files removed: %d\n", locks)
+	}
 	// The wake sentinels describe a mechanism that is expected to run. Turning it
 	// off resolves them — leaving them would nag forever about a deliberate state.
-	for _, key := range sentinelKeys(p, "wake-disarmed") {
-		warn.Clear(p, "wake-disarmed", key)
+	// Every kind a watcher can raise is listed: a sentinel that outlives the thing
+	// it describes is how the whole set lost its credibility.
+	//
+	// The trip files are NOT cleared: they say a session ran away, and that is a
+	// fact `wake off` does not make untrue — `whisper wake reset` is for that.
+	for _, kind := range []string{"wake-disarmed", "wake-ambiguous", "wake-no-owner", "wake-no-peer", "wake-no-session", "wake-budget", "wake-unknown-surface"} {
+		for _, key := range sentinelKeys(p, kind) {
+			warn.Clear(p, kind, key)
+		}
 	}
 	warn.Clear(p, "wake-ineffective", "")
 	fmt.Printf("   Same thing without this binary: touch %s (and rm to re-arm)\n", off)
@@ -141,6 +154,18 @@ func wakeStatus(p store.Paths) int {
 		fmt.Println("  → whisper doctor --fix removes the stale records")
 	}
 
+	// Sessions locked out by the hard trip. This is the one wake state that does
+	// NOT resolve itself with time, so `wake status` has to name it: an operator
+	// looking at a conversation that stopped waking would otherwise see a
+	// perfectly ARMED mechanism and no reason.
+	if tripped := wakeTripped(p); len(tripped) > 0 {
+		fmt.Println("\nSessions LOCKED OUT (hard wake trip):")
+		for _, sid := range tripped {
+			fmt.Printf("  ⛔ session %s — no autonomous wake until cleared\n", shortSID(sid))
+		}
+		fmt.Println("  → whisper wake reset <session-id>   (or --all)")
+	}
+
 	// Requested wake-ups, from the watchers' own journal. A count of zero over a
 	// week of use is the signature of a mechanism that never fires — the failure
 	// mode this journal exists for (doctor turns it into a sentinel).
@@ -153,6 +178,55 @@ func wakeStatus(p store.Paths) int {
 	return 0
 }
 
+// wakeReset clears the hard trip that locks a session out of autonomous wake.
+//
+// The trip is deliberately the one wake state a human has to acknowledge: a
+// sliding window that reopens by itself is a throttle, and a runaway loop that
+// throttles itself to a message every 30 s still runs all night. So the file
+// stays until someone says otherwise — here, or with `rm`, which the command
+// prints because an operator staring at a runaway must not have to trust the
+// binary that produced it.
+func wakeReset(p store.Paths, args []string) int {
+	tripped := wakeTripped(p)
+	if len(tripped) == 0 {
+		fmt.Println("No session is locked out — nothing to reset.")
+		return 0
+	}
+	all := false
+	var want string
+	for _, a := range args {
+		switch a {
+		case "--all", "-a":
+			all = true
+		default:
+			want = a
+		}
+	}
+	if !all && want == "" {
+		fmt.Println("Sessions locked out by the hard wake trip:")
+		for _, sid := range tripped {
+			fmt.Printf("  ⛔ %s\n", sid)
+		}
+		return errf(1, "whisper wake reset: name a session id, or --all")
+	}
+	cleared := 0
+	for _, sid := range tripped {
+		if !all && sid != want {
+			continue
+		}
+		if os.Remove(wakeTripPath(p, sid)) == nil {
+			cleared++
+			warn.Clear(p, "wake-tripped", sid)
+			fmt.Printf("✅ %s may wake again.\n", shortSID(sid))
+		}
+	}
+	if cleared == 0 {
+		return errf(1, "whisper wake reset: no session %q is locked out", want)
+	}
+	fmt.Printf("   Same thing without this binary: rm %s\n", filepath.Join(wakeDir(p), "<session-id>.tripped"))
+	return 0
+}
+
 // --- paths ------------------------------------------------------------------
 
 // wakeOffPath is the kill switch. Its mere existence disarms everything, which
@@ -160,10 +234,34 @@ func wakeStatus(p store.Paths) int {
 // must be enough, from any shell, with no working binary.
 func wakeOffPath(p store.Paths) string { return filepath.Join(p.State(), "wake-off") }
 
-// wakeDir holds one <sid>.lock (held by the watcher for its whole life) and one
+// wakeDir holds one <sid>.lock (held by the watcher for its whole life), one
 // <sid>.json record per session — the public "who is armed" view for doctor,
-// `wake status` and the menu-bar app.
+// `wake status` and the menu-bar app — and one <sid>.tripped per session locked
+// out by the hard wake budget.
 func wakeDir(p store.Paths) string { return filepath.Join(p.State(), "wake") }
+
+// wakeTripPath is the per-session lock-out written when the daily wake budget
+// is exhausted. A plain file for the same reason as the kill switch: it must be
+// removable with `rm`, and it must survive everything short of that.
+func wakeTripPath(p store.Paths, sid string) string {
+	return filepath.Join(wakeDir(p), sid+".tripped")
+}
+
+// wakeTripped lists the sessions currently locked out, sorted for stable output.
+func wakeTripped(p store.Paths) []string {
+	entries, err := os.ReadDir(wakeDir(p))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if name := e.Name(); strings.HasSuffix(name, ".tripped") {
+			out = append(out, strings.TrimSuffix(name, ".tripped"))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 func wakeLogPath(p store.Paths) string { return filepath.Join(p.State(), "wake.log") }
 
@@ -233,8 +331,18 @@ func wakeRecords(p store.Paths) []watcherRecord {
 // released by the kernel when the holder dies, so a lock that is still taken
 // means the writer of this record is still there (and therefore that its pid is
 // not a stranger's). Both must agree.
+//
+// The probe never CREATES the lock file: store.TryLock opens with O_CREATE, and
+// this function is called for every record by doctor, `wake status` and
+// `wake off`, so it used to leave one lock file behind for every record it
+// looked at — in a directory nothing ever purges and that every arming watcher
+// reads. No file means no watcher ever armed for that session here, which is
+// the answer anyway.
 func watcherAlive(p store.Paths, r watcherRecord) bool {
 	if r.PID <= 0 || !processAlive(r.PID) {
+		return false
+	}
+	if !fileExists(watcherLockPath(p, r.SID)) {
 		return false
 	}
 	if release, free := store.TryLock(filepath.Join(wakeDir(p), r.SID)); free {
@@ -242,6 +350,99 @@ func watcherAlive(p store.Paths, r watcherRecord) bool {
 		return false
 	}
 	return true
+}
+
+// watchedSessions is the set of sessions with a watcher running right now. It
+// is the liveness oracle of last resort — see runningSessionCount — because it
+// is written by whisper itself on every surface, unlike the native registry.
+func watchedSessions(p store.Paths) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range wakeRecords(p) {
+		if watcherAlive(p, r) {
+			out[r.SID] = true
+		}
+	}
+	return out
+}
+
+func watcherLockPath(p store.Paths, sid string) string {
+	return filepath.Join(wakeDir(p), sid+".lock")
+}
+
+// acquireWatcherLock takes the per-session watcher lock, retrying briefly.
+//
+// The retry is not politeness, it is a correctness fix: watcherAlive takes this
+// very lock for a few microseconds to decide whether a record is stale, and
+// doctor / `wake status` / `wake off` call it for every record on disk. A Stop
+// hook arming inside that window used to read the failure as "a sibling watcher
+// already holds this session" and exit 0 — one whole turn with no watcher, no
+// sentinel, and triggered by the very command an operator runs when they
+// suspect the wake path is broken. A real sibling holds the lock for its whole
+// life, so it is still refused; a probe is gone within a tick.
+func acquireWatcherLock(p store.Paths, sid string) (release func(), ok bool) {
+	target := filepath.Join(wakeDir(p), sid)
+	for i := 0; ; i++ {
+		if release, ok = store.TryLock(target); ok {
+			return release, true
+		}
+		if i >= watcherLockRetries {
+			return release, false
+		}
+		time.Sleep(watcherLockRetryDelay)
+	}
+}
+
+const (
+	watcherLockRetries    = 5
+	watcherLockRetryDelay = 40 * time.Millisecond
+)
+
+// sweepWakeLocks removes the <sid>.lock files of watchers that cannot possibly
+// still be running, and returns how many it removed.
+//
+// A watcher holds its lock for its whole life and never deletes the file, and
+// its <sid>.json record is deleted on a clean exit — so the lock is the one
+// artefact with no owner and no reaper. On a machine with a few dozen
+// conversations a day, state/wake/ grew without bound, and that directory is
+// re-read in full by every `wake status`, every doctor run and every watcher
+// arming (i.e. at the end of every turn).
+//
+// Age, not flock, decides: a watcher lives at most WHISPER_WAKE_TTL, so a lock
+// file older than twice that had its holder killed long ago. Probing the lock
+// instead would race an arming watcher for no gain.
+func sweepWakeLocks(p store.Paths) int {
+	removed := 0
+	for _, path := range staleWakeLockPaths(p) {
+		if os.Remove(path) == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+// staleWakeLocks counts what sweepWakeLocks would remove, so doctor can report
+// before it asks to fix.
+func staleWakeLocks(p store.Paths) int { return len(staleWakeLockPaths(p)) }
+
+func staleWakeLockPaths(p store.Paths) []string {
+	entries, err := os.ReadDir(wakeDir(p))
+	if err != nil {
+		return nil
+	}
+	maxAge := 2 * time.Duration(envInt("WHISPER_WAKE_TTL", 3600)) * time.Second
+	cutoff := time.Now().Add(-maxAge)
+	var out []string
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".lock") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		out = append(out, filepath.Join(wakeDir(p), e.Name()))
+	}
+	return out
 }
 
 // --- journals ---------------------------------------------------------------
@@ -274,6 +475,66 @@ func appendLog(path string, fields map[string]any) {
 	}
 	defer f.Close()
 	_, _ = f.Write(append(b, '\n'))
+}
+
+// wakeHistory is what state/wake.log remembers about ONE session: how many
+// wake-ups it asked for and when, and per message how many times it was
+// announced. Read once per watcher, in a single bounded pass, because both the
+// announcement memory and the wake budget need it and neither may cost a read
+// per tick.
+type wakeHistory struct {
+	at   []time.Time // when each wake-up was requested, in journal order
+	msgs map[string]*msgWakes
+}
+
+type msgWakes struct {
+	n    int
+	last time.Time
+	peer string
+}
+
+func readWakeHistory(p store.Paths, sid string) *wakeHistory {
+	h := &wakeHistory{msgs: map[string]*msgWakes{}}
+	for _, line := range tailLines(wakeLogPath(p), logTailBytes) {
+		var e wakeEntry
+		if json.Unmarshal(line, &e) != nil || e.SID != sid {
+			continue
+		}
+		at, err := time.Parse("2006-01-02T15:04:05Z", e.TS)
+		if err != nil {
+			// A line whose timestamp we cannot read still proves a wake happened;
+			// dropping it would silently widen the budget.
+			at = time.Time{}
+		}
+		h.at = append(h.at, at)
+		if e.MsgID == "" {
+			continue
+		}
+		w := h.msgs[e.MsgID]
+		if w == nil {
+			w = &msgWakes{}
+			h.msgs[e.MsgID] = w
+		}
+		w.n++
+		w.peer = e.Peer
+		if at.After(w.last) {
+			w.last = at
+		}
+	}
+	return h
+}
+
+// countSince counts the wake-ups this session requested since t. Entries with
+// an unreadable timestamp count against every window: a budget that can be
+// widened by writing a malformed line is not a budget.
+func (h *wakeHistory) countSince(t time.Time) int {
+	n := 0
+	for _, at := range h.at {
+		if at.IsZero() || !at.Before(t) {
+			n++
+		}
+	}
+	return n
 }
 
 // wakeLogSince returns the wake requests journaled since t, oldest first.

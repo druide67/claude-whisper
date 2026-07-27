@@ -68,7 +68,7 @@ Repeat for each project with a unique peer-id (e.g. `backend`, `mobile`, `api`).
 | `whisper doctor` | Diagnose the whole bus: orphan inboxes, stale peers, unresolved warnings |
 | `whisper rehome <wrong> <right>` | Move messages sent to a misspelled peer-id |
 | `whisper return <msg-id> "why"` | Hand a message back: it was meant for another conversation of this project |
-| `whisper wake [on\|off\|status]` | Autonomous wake-up: arm it, turn it off, see which sessions are watching |
+| `whisper wake [on\|off\|status\|reset]` | Autonomous wake-up: arm it, turn it off, see which sessions are watching, clear a locked-out one |
 
 Messages are received automatically — the hook injects them into Claude's context at the next prompt. Empty inbox = silent, zero tokens.
 
@@ -111,7 +111,7 @@ Thread tags appear in brackets:
 1. **Send** — `whisper send` writes a JSON file to `~/.claude-whisper/inbox/<peer>/`
 2. **Receive** — a `UserPromptSubmit` hook (`whisper check-inbox`) checks the inbox at every prompt
 3. **Empty inbox** — the hook exits silently in milliseconds — zero tokens, zero overhead
-4. **Nobody typing?** — a `Stop` hook watches the inbox between turns and wakes the conversation when mail arrives ([autonomous wake-up](#autonomous-wake-up--dont-wait-for-the-next-prompt))
+4. **Nobody typing?** — opt in and a `Stop` hook watches the inbox between turns, waking the conversation when mail arrives ([autonomous wake-up](#autonomous-wake-up--dont-wait-for-the-next-prompt))
 
 ```
 💻 Instance A                        💻 Instance B
@@ -157,21 +157,26 @@ It goes back into the inbox for the OTHER conversations, and never to the one th
 
 By default a message is delivered at the recipient's next prompt. If nobody is typing, it waits: measured on a real bus, half the messages waited over 30 minutes and one in ten over 13 hours.
 
-`whisper init` also installs a `Stop` hook (`whisper wake-wait`) that closes that gap. At the end of each turn it watches the inbox in the background; when mail lands, it exits with code **2**, and the platform starts a new turn — which delivers the message through the usual inbox hook. End to end: seconds instead of hours, with nobody at the keyboard.
+`whisper init my-app --wake` installs a `Stop` hook (`whisper wake-wait`) that closes that gap. At the end of each turn it watches the inbox in the background; when mail lands, it exits with code **2**, and the platform starts a new turn — which delivers the message through the usual inbox hook. End to end: seconds instead of hours, with nobody at the keyboard.
 
 This is Claude Code's own documented `async` + `asyncRewake` hook contract — **not** keystroke simulation, not a fake prompt, not a daemon. Nothing is typed anywhere, and no process survives the conversation it belongs to.
+
+It is **opt-in**, and stays that way: the hook lives in user-scope settings, so arming it in one project arms it everywhere, and a mechanism that makes the model take a turn — spending quota, running tools — with nobody at the keyboard is asked for explicitly. A wake-up that arrives in five seconds does not only make the answer fast; it makes the mistake fast, before anyone can stop it.
 
 What it deliberately refuses to do:
 
 - **It never delivers anything itself.** It says "there is mail" and stops; the woken turn does the delivery. One message, one delivery.
 - **It never guesses which conversation you meant.** If a message is addressed to the *project* rather than to one conversation, and several conversations of that project are running, no wake-up happens at all — the message waits for a human. Automating that coin toss is how a message reaches the wrong conversation, which has already caused contradictory orders on a production system. Address one conversation (`-s "title"`) and the wake-up is immediate.
 - **It never speaks with your authority.** The wake-up banner carries no message content and states explicitly that nobody typed a prompt and that a peer — not you — is talking.
+- **It never runs where nobody can be woken.** A single-shot run (`claude -p`, an SDK session, an MCP server) has no next turn: the watcher exits immediately instead of blocking the run or announcing a message to nobody.
+- **It never runs unbounded.** Each conversation gets a budget of wake-ups per hour, and a session that burns through the daily allowance is locked out until you clear it by hand (`whisper wake reset`). A limit that reopens by itself is a throttle, not a brake.
 
 ```bash
-whisper wake status   # armed? which sessions are watching, since when
-whisper wake off      # kill switch: stops every watcher now
+whisper init my-app --wake   # opt in (user scope: every project on this machine)
+whisper wake status          # armed? which sessions are watching, who is locked out
+whisper wake off             # kill switch: stops every watcher now
 whisper wake on
-whisper init my-app --no-wake   # or never install it in the first place
+whisper wake reset --all     # clear the sessions the hard budget locked out
 ```
 
 The kill switch is a plain file, so it works even if the binary is the thing misbehaving: `touch ~/.claude-whisper/state/wake-off`. And because a wake mechanism that silently stops working looks exactly like a quiet bus, `whisper doctor` correlates the wake-ups requested with the deliveries that followed and raises a sentinel when the ratio hits zero.

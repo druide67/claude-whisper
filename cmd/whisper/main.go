@@ -66,7 +66,7 @@ Commands:
   broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] <message>
   list [--sessions]
   clean [days]
-  init <peer-id> [project-dir] [--no-wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
+  init <peer-id> [project-dir] [--wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
   return <msg-id> [reason]
                          (hand a message back: it was meant for another
                           conversation of this project. The returning session
@@ -74,13 +74,16 @@ Commands:
                           returned it, a sentinel raises it to a human.)
   rehome <wrong-peer> <correct-peer> [--yes]
   doctor [--fix] [--yes] [--list-orphans]
-  wake [on|off|status]   (autonomous wake: arm, kill switch, who is watching)
+  wake [on|off|status|reset [<session-id>|--all]]
+                         (autonomous wake: arm, kill switch, who is watching,
+                          and clear a session locked out by the wake budget)
   check-inbox            (UserPromptSubmit hook; reads event JSON on stdin)
   wake-wait [peer-id]    (Stop hook, async+asyncRewake; blocks until mail
                           arrives, then exits 2 so the platform wakes the
                           model. Never consumes — delivery stays with
                           check-inbox on the woken turn. The peer comes from
-                          ./.whisper-peer unless given.)
+                          ./.whisper-peer unless given. Refuses to arm on a
+                          run with no next turn, e.g. claude -p.)
   spool-server <peer-id> (SSH forced-command target)
 `)
 }

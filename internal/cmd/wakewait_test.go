@@ -5,13 +5,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testSID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
 // armWatcher runs wake-wait with a short TTL so a test never blocks.
+//
+// CLAUDE_CODE_ENTRYPOINT is pinned: the watcher refuses to arm on a surface with
+// no next turn, and the suite must not depend on which one it happens to run
+// under. The empty value means "not launched by Claude Code at all", which is
+// exactly what a test run is.
 func armWatcher(t *testing.T, peer string) (stderr string, code int) {
 	t.Helper()
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "")
 	t.Setenv("WHISPER_WAKE_TTL", "2")
 	t.Setenv("WHISPER_WAKE_POLL_MS", "50")
 	return captureStderr(t, func() int { return WakeWait([]string{peer}) })
@@ -123,5 +130,69 @@ func TestWakeWaitRejectsAnInvalidPeer(t *testing.T) {
 
 	if code == 2 {
 		t.Fatal("an invalid peer-id must never produce a wake")
+	}
+}
+
+// --- surfaces that cannot be woken -------------------------------------------
+
+// `claude -p` sets CLAUDE_CODE_ENTRYPOINT=sdk-cli (measured 27/07/2026 on
+// 2.1.211/2.1.219, with and without SDK variables in the parent environment).
+// There is no next turn there: exiting 2 spends the message's announcement on
+// nobody, and a hook declared with asyncRewake alone would even block the run
+// until the watcher's TTL — the platform only backgrounds such a hook for an
+// interactive or streaming session.
+func TestWakeWaitDoesNotArmOnASingleShotRun(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "mail for a headless run"}) })
+
+	t.Setenv("WHISPER_WAKE_TTL", "2")
+	t.Setenv("WHISPER_WAKE_POLL_MS", "50")
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")
+	start := time.Now()
+	out, code := captureStderr(t, func() int { return WakeWait([]string{"bob"}) })
+
+	if code != 0 || out != "" {
+		t.Errorf("a single-shot run must not be woken: code=%d stderr=%q", code, out)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("the watcher must not block a run it cannot wake (blocked %s)", elapsed)
+	}
+	if fileExists(watcherRecordPath(p, testSID)) {
+		t.Error("a refused watcher must not publish an armed record")
+	}
+	// A known headless surface is normal operation, not a defect: no sentinel.
+	if len(sentinelKeys(p, "wake-unknown-surface")) != 0 {
+		t.Error("a documented headless entrypoint must not raise a sentinel")
+	}
+}
+
+// An entrypoint the allowlist has not learned about gets no wake either — but
+// silently losing a feature is how a mechanism dies unnoticed, so it says so.
+func TestWakeWaitWarnsOnAnUnknownSurface(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "hello"}) })
+
+	t.Setenv("WHISPER_WAKE_TTL", "2")
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "some-future-surface")
+	if _, code := captureStderr(t, func() int { return WakeWait([]string{"bob"}) }); code == 2 {
+		t.Fatal("an unrecognised surface must not be woken")
+	}
+	if !fileExists(filepath.Join(p.Warnings(), "wake-unknown-surface-some-future-surface.warn")) {
+		t.Fatal("refusing an unknown surface must be on the record")
+	}
+
+	// …and an operator who knows better can say so, which resolves the sentinel.
+	t.Setenv("WHISPER_WAKE_SURFACES", "some-future-surface")
+	if _, code := captureStderr(t, func() int { return WakeWait([]string{"bob"}) }); code != 2 {
+		t.Error("WHISPER_WAKE_SURFACES must re-enable the surface")
+	}
+	if fileExists(filepath.Join(p.Warnings(), "wake-unknown-surface-some-future-surface.warn")) {
+		t.Error("a resolved condition must clear its sentinel")
 	}
 }
