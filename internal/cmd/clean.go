@@ -12,17 +12,66 @@ import (
 	"github.com/druide67/claude-whisper/internal/store"
 )
 
-// Clean implements: whisper clean [days]. Removes archived messages older than
-// `days` days (default 7). A non-numeric arg is tolerated (falls back to 7),
-// matching the historical behavior.
+// Clean implements: whisper clean [days] [--yes]. Removes archived messages
+// older than `days` days (default 7). A non-numeric arg is tolerated (falls back
+// to 7), matching the historical behavior.
+//
+// `days` BELOW 1 IS REFUSED WITHOUT --yes, and the refusal is the whole point.
+// A cutoff of 0 means "older than now", i.e. everything: on 20/08/2026 a peer
+// typed `whisper clean 0` meaning to clean up, and erased 2862 archived messages
+// and 1555 journal lines across EVERY peer, with no confirmation, no dry run and
+// nothing to restore (that machine turned out to have no Time Machine
+// destination configured at all). A numeric argument that silently means
+// `rm -rf` on the whole bus history is a defect of this command, not a mistake of
+// its caller.
+//
+// The blast radius grew quietly: `clean` used to touch only the archive, and
+// trimJournals (added 27/07/2026, for a good reason — the journals carry session
+// titles and nothing purged them) put the AUDIT TRAIL behind the same unbounded
+// cutoff. Widening what a command destroys without bounding what it accepts is
+// how a housekeeping verb becomes a demolition one.
 func Clean(args []string) int {
 	days := 7
-	if len(args) > 0 {
-		if n, err := strconv.Atoi(args[0]); err == nil && n >= 0 {
-			days = n
+	yes := false
+	explicit := false
+	for _, a := range args {
+		switch a {
+		case "--yes", "-y":
+			yes = true
+		case "-h", "--help":
+			fmt.Println("Usage: whisper clean [days] [--yes]   (days < 1 wipes ALL history and needs --yes)")
+			return 0
+		default:
+			// Negatives are PARSED, not filtered out here. They used to fall
+			// through to the default of 7 because of an `n >= 0` guard, so
+			// `clean -1` quietly ran a 7-day retention — a silent
+			// reinterpretation of an absurd argument. And a negative cutoff
+			// lands in the FUTURE, i.e. it would delete more than 0 does, so it
+			// belongs behind the same refusal rather than behind an accident.
+			if n, err := strconv.Atoi(a); err == nil {
+				days, explicit = n, true
+			}
 		}
 	}
 	p := store.New()
+
+	// Refuse BEFORE counting anything: the numbers below would require reading
+	// the archive, and a refusal must not depend on a directory being readable.
+	if explicit && days < 1 && !yes {
+		return errf(1,
+			"Refusing `whisper clean %d`: a cutoff under 1 day means EVERY archived message and\n"+
+				"every audit line of EVERY peer, not just yours — this is the whole bus history.\n"+
+				"There is no undo and no backup inside whisper.\n"+
+				"  • routine housekeeping:      whisper clean 7\n"+
+				"  • you really mean everything: whisper clean %d --yes",
+			days, days)
+	}
+	// Consent to "everything" means everything, never more: a negative cutoff
+	// would sit in the future and start deleting mail that has not aged at all.
+	if days < 0 {
+		days = 0
+	}
+
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
 
 	entries, err := os.ReadDir(p.Archive())
