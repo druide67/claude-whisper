@@ -84,24 +84,22 @@ func WakeWait(args []string) int {
 			break
 		}
 	}
-	fromArg := peer != ""
 	if peer == "" {
 		peer = readSelfPeer()
 	}
 	if peer == "" {
-		cwd, _ := os.Getwd()
-		_ = warn.Write(p, "wake-no-peer", shaKey(cwd), map[string]any{
-			"cwd": cwd, "reason": "no readable .whisper-peer and no peer-id argument",
-		})
+		// Not a defect, so not a sentinel. The Stop hook is USER scope: it runs
+		// in every project on the machine, including the many that never
+		// enrolled a peer. Each of those used to leave a wake-no-peer file, one
+		// per directory, forever — 18 of them by 09/08/2026, drowning doctor's
+		// warnings section in noise about projects that simply do not use the
+		// bus. A directory without .whisper-peer is the normal case, and the
+		// right answer is to do nothing, quietly.
 		return 0
 	}
 	if !peerid.Valid(peer) {
 		// Only reachable with an explicit argument (readSelfPeer validates).
 		return errf(1, "whisper wake-wait: invalid peer-id %q", peer)
-	}
-	if !fromArg {
-		cwd, _ := os.Getwd()
-		warn.Clear(p, "wake-no-peer", shaKey(cwd))
 	}
 
 	// One watcher per session. The session id comes from the environment

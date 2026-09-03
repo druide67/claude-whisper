@@ -480,7 +480,7 @@ func TestWakeWaitResolvesItsPeerFromTheProjectFile(t *testing.T) {
 	}
 }
 
-func TestWakeWaitWithoutAnyPeerWarnsAndNeverWakes(t *testing.T) {
+func TestWakeWaitWithoutAnyPeerDeclinesQuietly(t *testing.T) {
 	p := sandbox(t)
 	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
 	t.Chdir(t.TempDir()) // no .whisper-peer here
@@ -491,8 +491,12 @@ func TestWakeWaitWithoutAnyPeerWarnsAndNeverWakes(t *testing.T) {
 	if code == 2 {
 		t.Fatalf("a watcher that does not know its peer must never wake anyone: %s", out)
 	}
-	if len(sentinelKeys(p, "wake-no-peer")) == 0 {
-		t.Error("declining must leave a fail-loud sentinel")
+	// And it must decline QUIETLY. The hook is user scope, so it runs in every
+	// project on the machine, most of which never enrolled a peer: a sentinel
+	// per such directory (43 by 03/09/2026) is noise about the normal case, and
+	// it buried the warnings that mattered.
+	if n := len(sentinelKeys(p, "wake-no-peer")); n != 0 {
+		t.Errorf("a directory without a peer is not a defect, yet %d wake-no-peer sentinel(s) were written", n)
 	}
 }
 
