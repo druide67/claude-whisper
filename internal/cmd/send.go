@@ -69,14 +69,17 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 	if o.replyTo != "" && !peerid.ValidMsgID(o.replyTo) {
 		return errf(1, "Error: --reply-to expects a msg-<ts>-<hex> id (got: %s)", o.replyTo)
 	}
-	// Session target: normalize + validate the address grammar, then advise
-	// (never block) when nothing live currently answers to it.
+	// Session target: normalize + validate the grammar (a title or a '#' id
+	// prefix), then gate: refused on proof that live sessions exist and none
+	// carries the target, advisory otherwise. -F sends anyway.
 	if o.session != "" && o.session != peerid.Broadcast {
 		o.session = peerid.NormalizeTitle(o.session)
-		if err := peerid.ValidateTitle(o.session); err != nil {
+		if err := peerid.ValidateTarget(o.session); err != nil {
 			return errf(1, "Error: --session: %v", err)
 		}
-		adviseSessionTarget(p, to, o.session)
+		if !gateSessionTarget(p, to, from, o.session, o.force) {
+			return 1
+		}
 	}
 
 	// Fail-loud on an unregistered recipient (unless --force): an orphan inbox
@@ -306,7 +309,7 @@ func senderIdentity(p store.Paths, from string) (sid, title string) {
 //     asked for, and a default must never turn an immediate delivery into an
 //     8 h wait-then-escalate: a message addressed to a conversation whose
 //     window is closed is invisible until WHISPER_ROUTE_TIMEOUT, then handed to
-//     the next session as metadata only. Judging that on the heartbeat alone
+//     the next session (in full by default). Judging that on the heartbeat alone
 //     (36 h) proved nothing — review of 27/07/2026, reproduced: a reply sent 3 h
 //     after the human closed the asking window was addressed to it anyway.
 //   - "no evidence" is still not proof of death, and it comes in two shapes:
@@ -376,32 +379,72 @@ func provenRunning(ms *multi.State, now, grace int64) (alive map[string]bool, kn
 
 // --- send-time advisories ---------------------------------------------------
 
-// adviseSessionTarget warns (stderr, never blocks) when no running session of
-// the recipient currently carries the targeted title — a typo means 8h of
-// silence before escalation, so surface it at send time. The registry is
-// advisory only.
-//
-// "Running", not "heartbeated": a title carried only by a window that was
-// closed this morning is exactly the case that waits 8 h and then escalates to
-// metadata only, and it is the case the heartbeat-only test used to hide.
-func adviseSessionTarget(p store.Paths, to, title string) {
+// gateSessionTarget decides whether a -s target may leave: refused (exit 1, the
+// valid addresses listed) when the registry PROVES live sessions and none carries
+// it; a warning and a send when nothing can be proven. -F sends anyway.
+func gateSessionTarget(p store.Paths, to, from, target string, force bool) bool {
 	ms := multi.Load(p.MultiState(to))
 	now := time.Now().Unix()
 	grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
-	_, titles, anonymous := liveSessions(ms, now, grace)
+	live, titles, anonymous := liveSessions(ms, now, grace)
+	prefix := peerid.PrefixOf(target)
 	for _, t := range titles {
-		if t == title {
-			return
+		if t == target {
+			return true
 		}
 	}
-	fmt.Fprintf(os.Stderr, "⚠️  whisper send: no live session of %q is titled %q — the message will wait (escalated after %dh).\n",
-		to, title, int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800))/3600)
-	if len(titles) > 0 {
-		fmt.Fprintf(os.Stderr, "    Live titled sessions: %s\n", strings.Join(titles, ", "))
+	if prefix != "" {
+		alive, known := provenRunning(ms, now, grace)
+		for sid, e := range ms.Sessions {
+			if strings.HasPrefix(sid, prefix) && now-e.LastSeen <= grace && (!known || alive[sid]) {
+				return true
+			}
+		}
 	}
-	if anonymous > 0 {
+	_, known := provenRunning(ms, now, grace)
+	hours := int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800)) / 3600
+	refuse := known && live > 0 && !force
+	if refuse {
+		fmt.Fprintf(os.Stderr, "Error: no live session of %q is titled %q — refused (nothing was queued).\n", to, target)
+	} else {
+		fmt.Fprintf(os.Stderr, "⚠️  whisper send: no live session of %q is titled %q — the message will wait (re-routed after %dh).\n",
+			to, target, hours)
+	}
+	if _, ownTitle := senderIdentity(p, from); ownTitle != "" && ownTitle == target {
+		fmt.Fprintf(os.Stderr, "    %q is YOUR OWN session title: -s names the RECIPIENT's session, -f the sender.\n", target)
+	}
+	if len(titles) > 0 {
+		fmt.Fprintf(os.Stderr, "    Live titled sessions: %s\n", strings.Join(quoteAll(titles), ", "))
+	}
+	if ids := liveAnonymousIDs(ms, now, grace); len(ids) > 0 {
+		fmt.Fprintf(os.Stderr, "    Untitled live sessions, addressable by id prefix: %s\n", strings.Join(ids, ", "))
+	} else if anonymous > 0 {
 		fmt.Fprintf(os.Stderr, "    Plus %d anonymous session(s) — a session must be renamed (UI pencil) to be targetable.\n", anonymous)
 	}
+	if refuse {
+		fmt.Fprintf(os.Stderr, "    Or answer one of its messages: whisper send -r <msg-id> %s \"…\" · or -F to send anyway.\n", to)
+		return false
+	}
+	if force && known && live > 0 {
+		fmt.Fprintf(os.Stderr, "    Sent anyway (-F).\n")
+	}
+	return true
+}
+
+// liveAnonymousIDs lists, as '#' + 8 characters, the running untitled sessions
+// of a peer — the same label the hook renders for them, so an operator can
+// paste it straight into -s.
+func liveAnonymousIDs(ms *multi.State, now, grace int64) []string {
+	alive, known := provenRunning(ms, now, grace)
+	var out []string
+	for sid, e := range ms.Sessions {
+		if e.Title != "" || now-e.LastSeen > grace || (known && !alive[sid]) {
+			continue
+		}
+		out = append(out, "'#"+truncRunes(sid, 8)+"'")
+	}
+	sort.Strings(out)
+	return out
 }
 
 // adviseAmbiguousTarget warns when the recipient runs SEVERAL live sessions and

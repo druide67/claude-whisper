@@ -50,6 +50,17 @@ type runCtx struct {
 	running    map[string]bool
 	runningOK  bool // false = the registry cannot tell, fall back to heartbeats
 	runningSet bool // resolved flag (a nil map is a legitimate answer)
+
+	// Messages this run RETAINED, with the reason — journaled once per
+	// (message, session, reason) so a wait can be diagnosed after the fact.
+	held     []map[string]any
+	heldMem  map[string]int64 // key "id|reason" → first journaled (run/held/<sid>.json)
+	heldDirt bool
+
+	// escalateFull: past the route timeout, an explicit address nobody is proven
+	// to carry is delivered IN FULL under a re-routed banner (default), instead
+	// of as metadata only (WHISPER_ESCALATE_MODE=metadata, the older contract).
+	escalateFull bool
 }
 
 // routing decision for one message
@@ -131,9 +142,10 @@ func CheckInbox(args []string) int {
 
 	rc := &runCtx{
 		p: p, peer: peer, consume: consume,
-		now:     time.Now().Unix(),
-		grace:   int64(envInt("WHISPER_SESSION_GRACE", 129600)),
-		timeout: int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800)),
+		now:          time.Now().Unix(),
+		grace:        int64(envInt("WHISPER_SESSION_GRACE", 129600)),
+		timeout:      int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800)),
+		escalateFull: escalateMode() == "full",
 	}
 	if peerid.ValidSession(ev.SessionID) {
 		rc.sid = ev.SessionID
@@ -177,6 +189,9 @@ func CheckInbox(args []string) int {
 
 	files := collectMessages(p, peer)
 	if len(files) == 0 {
+		if rc.consume && rc.sid != "" {
+			rc.saveHeld() // an empty inbox is exactly when the hold memory is stale
+		}
 		return 0
 	}
 
@@ -296,15 +311,24 @@ func CheckInbox(args []string) int {
 	}
 
 	// Housekeeping: seen-entries whose message vanished (lost archive race)
-	// must not survive forever.
+	// must not survive forever — nor the hold memory of a message that left.
 	if rc.consume && rc.sid != "" {
 		rc.ms.PruneSeen(func(id string) bool { return fileExists(filepath.Join(p.Inbox(rc.peer), id+".json")) })
+		rc.saveHeld()
 	}
 
-	if count > 0 || len(consumed) > 0 {
+	if count > 0 || len(consumed) > 0 || len(rc.held) > 0 {
 		entry := map[string]any{
 			"ev": ev.Name, "sid": rc.sid, "title": rc.title, "peer": peer,
 			"consume": consume, "rendered": count, "consumed": consumed,
+		}
+		// What this run RETAINED and why. A run that holds nothing writes no
+		// such key; a journal reader tolerates its absence like any optional key.
+		if len(rc.held) > 0 {
+			entry["held"] = rc.held
+			if evTitle := peerid.NormalizeTitle(ev.SessionTitle); evTitle != "" && evTitle != rc.title {
+				entry["own_title_event"] = truncRunes(evTitle, 64)
+			}
 		}
 		// A non-consuming pass (SessionStart & co) used to journal only a
 		// count, so the audit trail could not say WHICH messages it had put
@@ -386,9 +410,100 @@ func route(rc *runCtx, f string, m *msg.Message) action {
 		return actClaim // consume-once via claim (uniform exactly-once)
 	case title == peerid.Broadcast:
 		return routeStar(rc, f, m)
+	case peerid.IsPrefix(peerid.NormalizeTitle(title)):
+		return routeByPrefix(rc, f, m, peerid.PrefixOf(peerid.NormalizeTitle(title)))
 	default:
 		return routeByTitle(rc, f, m, peerid.NormalizeTitle(title))
 	}
+}
+
+// escalateMode reads WHISPER_ESCALATE_MODE: "full" (default) or "metadata".
+// Anything else clamps to the default — a typo must never quietly restore the
+// content-losing fate.
+func escalateMode() string {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("WHISPER_ESCALATE_MODE"))); v == "metadata" {
+		return v
+	}
+	return "full"
+}
+
+// expiredFate: past the route timeout with no proof anyone carries the target,
+// an automatic address falls back in full, and so does an explicit one unless
+// WHISPER_ESCALATE_MODE=metadata asks for the metadata-only escalation.
+func expiredFate(rc *runCtx, m *msg.Message) action {
+	if autoTargeted(m) || rc.escalateFull {
+		return actFallback
+	}
+	return actEscalate
+}
+
+// hold records that this run retained message m (addressed elsewhere) and why,
+// once per (message, session, reason) — a line per look would drown the journal.
+// Only a consuming run with a proven identity records: a SessionStart holds by design.
+func (rc *runCtx) hold(m *msg.Message, target, reason string) {
+	if !rc.consume || rc.sid == "" {
+		return
+	}
+	if rc.heldMem == nil {
+		rc.heldMem = loadHeld(rc.p, rc.sid)
+	}
+	key := m.ID + "|" + reason
+	if _, seen := rc.heldMem[key]; seen {
+		return
+	}
+	rc.heldMem[key] = rc.now
+	rc.heldDirt = true
+	rc.held = append(rc.held, map[string]any{
+		"id": m.ID, "from": m.From, "target": truncRunes(target, 64), "reason": reason,
+	})
+}
+
+// heldPath is the per-session memory of journaled holds. Under run/ (ephemeral,
+// machine-local): it names a session id and means nothing on another host.
+func heldPath(p store.Paths, sid string) string {
+	return filepath.Join(p.Root, "run", "held", sid+".json")
+}
+
+func loadHeld(p store.Paths, sid string) map[string]int64 {
+	out := map[string]int64{}
+	b, err := os.ReadFile(heldPath(p, sid))
+	if err == nil {
+		_ = json.Unmarshal(b, &out)
+	}
+	if out == nil {
+		out = map[string]int64{}
+	}
+	return out
+}
+
+// saveHeld persists the hold memory minus the messages that left the inbox:
+// bounded by what is still pending, never by time. Called at the end of every
+// consuming run with an identity — one stat when there is nothing to remember.
+func (rc *runCtx) saveHeld() {
+	if rc.sid == "" {
+		return
+	}
+	if rc.heldMem == nil {
+		if !fileExists(heldPath(rc.p, rc.sid)) {
+			return
+		}
+		rc.heldMem = loadHeld(rc.p, rc.sid)
+	}
+	for key := range rc.heldMem {
+		id := key
+		if i := strings.IndexByte(key, '|'); i >= 0 {
+			id = key[:i]
+		}
+		if !fileExists(filepath.Join(rc.p.Inbox(rc.peer), id+".json")) {
+			delete(rc.heldMem, key)
+		}
+	}
+	if len(rc.heldMem) == 0 {
+		_ = os.Remove(heldPath(rc.p, rc.sid))
+		return
+	}
+	_ = store.EnsureDir(filepath.Dir(heldPath(rc.p, rc.sid)))
+	_ = store.AtomicWriteJSON(heldPath(rc.p, rc.sid), rc.heldMem)
 }
 
 // routeByID routes a message addressed to ONE session id.
@@ -414,6 +529,7 @@ func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
 	// proves it covers this surface; otherwise nothing here decides.
 	if rc.consume {
 		if alive, known := rc.runningTargets(); known && alive[target] {
+			rc.hold(m, target, "target-id-live-elsewhere")
 			return actSkip // it keeps its mail, however long it takes
 		}
 		// Proven gone (provenGone: POSITIVE evidence, never mere absence). The
@@ -432,12 +548,9 @@ func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
 	}
 	if expiredTargeted(rc, f) {
 		// Same rule for a target we could NOT prove anything about: past the
-		// timeout an automatic address falls back in full, an explicit one
-		// escalates as metadata only.
-		if autoTargeted(m) {
-			return actFallback
-		}
-		return actEscalate
+		// timeout the message is delivered here, in full (metadata only when
+		// the operator asked for it and the address was explicit).
+		return expiredFate(rc, m)
 	}
 	// Waiting. A target that cannot consume is worth surfacing NOW in
 	// doctor/whisperbar rather than at the escalation timeout: a malformed,
@@ -447,8 +560,13 @@ func routeByID(rc *runCtx, f string, m *msg.Message, target string) action {
 	if rc.consume && rc.sid != "" && !rc.sessionCanConsume(target) {
 		_ = warn.Write(rc.p, "unrouted-pending", msgKey(f), map[string]any{
 			"msg_id": m.ID, "from": m.From, "target_session_id": truncRunes(target, 64),
-			"on_timeout": timeoutFate(m),
+			"on_timeout": timeoutFate(rc, m),
 		})
+		rc.hold(m, target, "target-id-unknown")
+	} else if rc.sid == "" {
+		rc.hold(m, target, "identity-unproven")
+	} else {
+		rc.hold(m, target, "target-id-live-elsewhere")
 	}
 	return actSkip
 }
@@ -477,11 +595,14 @@ func autoTargeted(m *msg.Message) bool {
 // timeoutFate says, in the sentinel an operator reads, what will happen to a
 // waiting targeted message once the route timeout expires. A wait whose outcome
 // is unknown is a wait nobody can triage.
-func timeoutFate(m *msg.Message) string {
+func timeoutFate(rc *runCtx, m *msg.Message) string {
 	if autoTargeted(m) {
 		return "delivered peer-level, in full (the address was automatic)"
 	}
-	return "escalated to the next session, metadata only (the address was explicit)"
+	if rc.escalateFull {
+		return "delivered peer-level, in full, under a re-routed banner (WHISPER_ESCALATE_MODE=full)"
+	}
+	return "escalated to the next session, metadata only (WHISPER_ESCALATE_MODE=metadata)"
 }
 
 // routeByTitle routes a message addressed to one session title.
@@ -511,23 +632,59 @@ func routeByTitle(rc *runCtx, f string, m *msg.Message, target string) action {
 	// cannot tell, the timeout stays the judge, as before.
 	if rc.consume {
 		if _, known := rc.runningTargets(); known && rc.anyTitledCanConsume(target) {
+			rc.hold(m, target, "target-title-live-elsewhere")
 			return actSkip // it keeps its mail, however long it takes
 		}
 	}
-	// A title is only ever set by an explicit -s, so its expiry always takes
-	// the metadata-only escalation (see autoTargeted): the target is not proven
-	// live, and the operator's address means the content waits for a reader who
-	// opts in.
+	// A title is only ever set by an explicit -s. Past the timeout, with no
+	// proof that anyone carries it, expiredFate decides (full by default).
 	if expiredTargeted(rc, f) {
-		return actEscalate
+		return expiredFate(rc, m)
 	}
 	// Waiting. If nobody able to consume carries the title, make it visible NOW
 	// in doctor/whisperbar rather than 8h from now.
 	if rc.consume && rc.sid != "" && !rc.anyTitledCanConsume(target) {
 		_ = warn.Write(rc.p, "unrouted-pending", msgKey(f), map[string]any{
 			"msg_id": m.ID, "from": m.From, "target_session": truncRunes(target, 64),
-			"on_timeout": timeoutFate(m),
+			"on_timeout": timeoutFate(rc, m),
 		})
+		rc.hold(m, target, "target-title-unknown")
+	} else if rc.sid == "" {
+		rc.hold(m, target, "identity-unproven")
+	} else {
+		rc.hold(m, target, "target-title-live-elsewhere")
+	}
+	return actSkip
+}
+
+// routeByPrefix routes a message addressed as '#<start of a session id>', the
+// label the hook renders for an untitled sender. Same shape as routeByTitle
+// minus re-identification (an id is never renamed); the atomic claim settles a collision.
+func routeByPrefix(rc *runCtx, f string, m *msg.Message, prefix string) action {
+	shown := "#" + prefix
+	if rc.consume && rc.sid != "" && strings.HasPrefix(rc.sid, prefix) {
+		warn.Clear(rc.p, "unrouted-pending", msgKey(f))
+		return actClaim
+	}
+	if rc.consume {
+		if _, known := rc.runningTargets(); known && rc.anyPrefixedCanConsume(prefix) {
+			rc.hold(m, shown, "target-prefix-live-elsewhere")
+			return actSkip
+		}
+	}
+	if expiredTargeted(rc, f) {
+		return expiredFate(rc, m)
+	}
+	if rc.consume && rc.sid != "" && !rc.anyPrefixedCanConsume(prefix) {
+		_ = warn.Write(rc.p, "unrouted-pending", msgKey(f), map[string]any{
+			"msg_id": m.ID, "from": m.From, "target_session": truncRunes(shown, 64),
+			"on_timeout": timeoutFate(rc, m),
+		})
+		rc.hold(m, shown, "target-prefix-unknown")
+	} else if rc.sid == "" {
+		rc.hold(m, shown, "identity-unproven")
+	} else {
+		rc.hold(m, shown, "target-prefix-live-elsewhere")
 	}
 	return actSkip
 }
@@ -624,6 +781,25 @@ func (rc *runCtx) anyTitledCanConsume(title string) bool {
 	return false
 }
 
+// anyPrefixedCanConsume is anyTitledCanConsume for an id prefix.
+func (rc *runCtx) anyPrefixedCanConsume(prefix string) bool {
+	alive, known := rc.runningTargets()
+	if !known {
+		for sid, e := range rc.ms.Sessions {
+			if strings.HasPrefix(sid, prefix) && rc.now-e.LastSeen <= rc.grace {
+				return true
+			}
+		}
+		return false
+	}
+	for sid := range alive {
+		if strings.HasPrefix(sid, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // routeStar routes a '*' message: every live session renders it once.
 func routeStar(rc *runCtx, f string, m *msg.Message) action {
 	if !rc.consume || rc.sid == "" {
@@ -697,8 +873,12 @@ func fallbackBanner(rc *runCtx, f string, m *msg.Message) string {
 	if sid, _ := m.Target(); sid != "" && rc.provenGone(sid) {
 		reason = "is no longer running"
 	}
-	return fmt.Sprintf("\n> ↩ **re-routed**: auto-addressed to %s, which %s — delivered here instead, in full.",
-		targetLabel(m), reason)
+	how := "auto-addressed"
+	if !autoTargeted(m) {
+		how = "addressed by the sender (-s)"
+	}
+	return fmt.Sprintf("\n> ↩ **re-routed**: %s to %s, which %s — delivered here instead, in full.",
+		how, targetLabel(m), reason)
 }
 
 // escalateClaim consumes an escalated message: the inbox→archive rename IS the
@@ -732,6 +912,9 @@ func escalateClaim(rc *runCtx, f string, m *msg.Message) bool {
 func targetLabel(m *msg.Message) string {
 	if sid, _ := m.Target(); sid != "" {
 		return "session id " + truncRunes(sid, 64)
+	}
+	if t := peerid.NormalizeTitle(m.Session); peerid.IsPrefix(t) {
+		return "session " + truncRunes(t, 64)
 	}
 	return fmt.Sprintf("session “%s”", truncRunes(peerid.NormalizeTitle(m.Session), 64))
 }

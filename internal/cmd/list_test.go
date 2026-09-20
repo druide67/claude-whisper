@@ -32,8 +32,9 @@ func lineWith(t *testing.T, out, needle string) string {
 func TestListSessionsMarksAClosedWindow(t *testing.T) {
 	p := sandbox(t)
 	initPeer(t, "bob")
-	fakeRegistry(t, "sessOPEN001") // the only session that owns a process
+	fakeRegistry(t, "sessOPEN001", "anonOPEN01") // the sessions that own a process
 	heartbeat(t, p, "bob", "sessOPEN001", "Open")
+	heartbeat(t, p, "bob", "anonOPEN01", "")     // running, untitled: reachable by id prefix
 	heartbeat(t, p, "bob", "sessSHUT001", "Ops") // fresh heartbeat, window closed
 	heartbeat(t, p, "bob", "sessANON001", "")    // idem, and untitled
 
@@ -47,8 +48,13 @@ func TestListSessionsMarksAClosedWindow(t *testing.T) {
 	if l := lineWith(t, out, `"Open"`); strings.Contains(l, "CLOSED") {
 		t.Errorf("a running session must be offered plainly, got %q", l)
 	}
-	if l := lineWith(t, out, "anonymous"); !strings.Contains(l, "1 of them closed") {
+	if l := lineWith(t, out, "CLOSED window — -s will not reach them"); !strings.HasPrefix(strings.TrimSpace(l), "└ 1 untitled") {
 		t.Errorf("an untitled session with no process is closed too, got %q", l)
+	}
+	// An untitled RUNNING session is offered with the '#' prefix that reaches it
+	// — the same label the hook renders for it.
+	if l := lineWith(t, out, "reachable with"); !strings.Contains(l, "-s '#anonOPEN'") {
+		t.Errorf("a running untitled session must be offered by id prefix, got %q", l)
 	}
 }
 

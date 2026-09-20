@@ -159,7 +159,7 @@ func spoolDeposit(p store.Paths, peer string) int {
 	// grammar (a crafted title is a conversation-sniping / banner-injection /
 	// escalation-spam vector).
 	if parsed.Session != "" && parsed.Session != peerid.Broadcast {
-		if err := peerid.ValidateTitle(peerid.NormalizeTitle(parsed.Session)); err != nil {
+		if err := peerid.ValidateTarget(peerid.NormalizeTitle(parsed.Session)); err != nil {
 			return errf(1, "spool-server: invalid session target: %v", err)
 		}
 	}
@@ -251,12 +251,17 @@ func spoolDeposit(p store.Paths, peer string) int {
 			return ms.Live(sid, now, grace)
 		}
 		anyTitled := func(t string) bool {
+			prefix := peerid.PrefixOf(t)
 			for sid, e := range ms.Sessions {
-				if e.Title == t && running(sid) {
+				if (e.Title == t || (prefix != "" && strings.HasPrefix(sid, prefix))) && running(sid) {
 					return true
 				}
 			}
 			return false
+		}
+		fate := "re-routed in full to the next conversation"
+		if escalateMode() == "metadata" {
+			fate = "escalated (metadata only)"
 		}
 		switch {
 		case parsed.SessionID != "" && !running(parsed.SessionID):
@@ -277,10 +282,10 @@ func spoolDeposit(p store.Paths, peer string) int {
 				fmt.Printf("warning: no running session of %s carries the targeted session_id — this reply goes peer-level, in full, to whichever conversation prompts next\n", m.To)
 				break
 			}
-			fmt.Printf("warning: no running session of %s carries the targeted session_id — message will wait, escalated after %dh (metadata only)\n", m.To, hours)
+			fmt.Printf("warning: no running session of %s carries the targeted session_id — message will wait, %s after %dh\n", m.To, fate, hours)
 		case parsed.SessionID == "" && !anyTitled(title):
-			fmt.Printf("warning: no running session of %s is titled %q — message will wait, escalated after %dh (metadata only)\n",
-				m.To, truncRunes(title, 64), hours)
+			fmt.Printf("warning: no running session of %s is titled %q — message will wait, %s after %dh\n",
+				m.To, truncRunes(title, 64), fate, hours)
 		}
 	}
 	return 0

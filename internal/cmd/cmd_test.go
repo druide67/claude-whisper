@@ -335,6 +335,8 @@ func TestTargetedEscalationAfterTimeout(t *testing.T) {
 	initPeer(t, "alice")
 	proj := initPeer(t, "bob")
 	t.Chdir(proj)
+	// The metadata-only fate is opt-in (WHISPER_ESCALATE_MODE).
+	t.Setenv("WHISPER_ESCALATE_MODE", "metadata")
 	capture(t, "", func() int { return Send([]string{"-f", "alice", "-s", "Ghost", "bob", "contenu-prive"}) })
 	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
 	// age the message past the (zero) timeout
@@ -991,8 +993,9 @@ func TestSpoolDepositAdvisoryProvesTheTargetAndNamesTheRightFate(t *testing.T) {
 		t.Errorf("a running target must be confirmed silently, got %q", out)
 	}
 
-	// A title carried only by a closed window is not a route either — and that
-	// one really does escalate, metadata only: the address was explicit.
+	// A title carried only by a closed window is not a route either. Its fate
+	// follows WHISPER_ESCALATE_MODE: re-routed in full by default,
+	// metadata only when the operator asks for the old contract.
 	out, code = spoolDep(t, "remote-agent",
 		`{"id":"msg-1000-aa03","from":"remote-agent","to":"bob","content":"x","session":"Ops"}`)
 	if code != 0 {
@@ -1001,8 +1004,20 @@ func TestSpoolDepositAdvisoryProvesTheTargetAndNamesTheRightFate(t *testing.T) {
 	if !strings.Contains(out, "warning") || !strings.Contains(out, `"Ops"`) {
 		t.Errorf("a title whose only carrier is closed must be advised, got %q", out)
 	}
-	if !strings.Contains(out, "escalated") {
-		t.Errorf("an explicit title address keeps its metadata-only escalation: %q", out)
+	if !strings.Contains(out, "re-routed in full") || strings.Contains(out, "metadata") {
+		t.Errorf("the default fate of an explicit address is a full re-route: %q", out)
+	}
+	t.Setenv("WHISPER_ESCALATE_MODE", "metadata")
+	out, _ = spoolDep(t, "remote-agent",
+		`{"id":"msg-1000-aa04","from":"remote-agent","to":"bob","content":"x","session":"Ops"}`)
+	if !strings.Contains(out, "metadata only") {
+		t.Errorf("metadata mode must be named to the remote sender: %q", out)
+	}
+	// A '#' prefix of a RUNNING session is a route: nothing to warn about.
+	out, code = spoolDep(t, "remote-agent",
+		`{"id":"msg-1000-aa05","from":"remote-agent","to":"bob","content":"x","session":"#sessLIVE"}`)
+	if code != 0 || strings.Contains(out, "warning") {
+		t.Errorf("a prefix of a running session must be accepted silently: %q", out)
 	}
 }
 
@@ -1446,6 +1461,7 @@ func TestUnroutedPendingClearedOnEscalation(t *testing.T) {
 	initPeer(t, "alice")
 	proj := initPeer(t, "bob")
 	t.Chdir(proj)
+	t.Setenv("WHISPER_ESCALATE_MODE", "metadata")
 	capture(t, "", func() int { return Send([]string{"-f", "alice", "-s", "Ghost", "bob", "will-escalate"}) })
 
 	// pending state first (nobody carries "Ghost")

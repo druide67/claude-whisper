@@ -201,6 +201,9 @@ func (d *doctorRun) audit() int {
 	fmt.Println("\n[7] autonomous wake (Stop hook)")
 	d.checkWake(pf, peersExist)
 
+	// [7b] a sentinel that outlived its message: relabel it, never drop it
+	d.checkVanished()
+
 	// [8] sentinels
 	fmt.Println("\n[8] state/warnings/ sentinels (informational)")
 	if warns := d.warnFiles(); len(warns) == 0 {
@@ -241,6 +244,9 @@ func (d *doctorRun) audit() int {
 	if stale == 0 {
 		d.emitOK("all active peers fresh")
 	}
+
+	// [10] what the hooks RETAINED, and why (delivery.log "held", last 24 h)
+	d.checkHeld()
 
 	// summary
 	fmt.Printf("\n── summary ──\n  ✅ ok       : %d\n  ⚠️  warnings : %d\n  ❌ critical : %d\n", d.ok, d.warns, d.crits)
@@ -750,4 +756,115 @@ func permOf(path string) string {
 func dirExists(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()
+}
+
+// checkVanished relabels an `unrouted-pending` sentinel whose message is in no
+// inbox, claim or archive as `vanished`: nothing here removes a message without
+// archiving it, so the sentinel is evidence — never cleared by the tool.
+func (d *doctorRun) checkVanished() {
+	for _, w := range d.warnFiles() {
+		base := filepath.Base(w)
+		if !strings.HasPrefix(base, "unrouted-pending-") {
+			continue
+		}
+		key := strings.TrimSuffix(strings.TrimPrefix(base, "unrouted-pending-"), ".warn")
+		if messageOnDisk(d.p, key) {
+			continue
+		}
+		fields := map[string]any{"msg_id": key}
+		if b, err := os.ReadFile(w); err == nil {
+			var old map[string]any
+			if json.Unmarshal(b, &old) == nil {
+				for _, k := range []string{"from", "target_session", "target_session_id"} {
+					if v, ok := old[k]; ok {
+						fields[k] = v
+					}
+				}
+				if ts, ok := old["ts"]; ok {
+					fields["pending_since"] = ts
+				}
+			}
+		}
+		if fi, err := os.Stat(w); err == nil {
+			fields["last_seen"] = fi.ModTime().UTC().Format("2006-01-02T15:04:05Z")
+		}
+		fields["note"] = "message file gone without archive or journal line — not removed by whisper; investigate, then rm this sentinel by hand"
+		if warn.Write(d.p, "vanished", key, fields) == nil {
+			warn.Clear(d.p, "unrouted-pending", key)
+			d.emitWarn("%s: message vanished from disk while waiting — sentinel relabeled vanished-%s.warn", key, key)
+		}
+	}
+}
+
+// messageOnDisk reports whether <id>.json still exists anywhere a message can
+// legitimately be: an inbox, a claim, the archive (one level of subdirectory
+// tolerated — older layouts archived per peer).
+func messageOnDisk(p store.Paths, id string) bool {
+	name := id + ".json"
+	for _, pat := range []string{
+		filepath.Join(p.Root, "inbox", "*", name),
+		filepath.Join(p.Root, "run", "claims", "*", name),
+		filepath.Join(p.Root, "run", "processing", "*", name),
+		filepath.Join(p.Archive(), name),
+		filepath.Join(p.Archive(), "*", name),
+	} {
+		if m, _ := filepath.Glob(pat); len(m) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// checkHeld aggregates the `held` entries of state/delivery.log over the last
+// 24 h by peer and reason — what the hooks retained, and why.
+func (d *doctorRun) checkHeld() {
+	fmt.Println("\n[10] retained messages (delivery.log \"held\", last 24h)")
+	f, err := os.Open(filepath.Join(d.p.State(), "delivery.log"))
+	if err != nil {
+		d.emitOK("no delivery.log yet")
+		return
+	}
+	defer f.Close()
+	cutoff := time.Now().Add(-24 * time.Hour)
+	counts := map[string]int{}
+	msgs := map[string]map[string]bool{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		var e struct {
+			TS   string `json:"ts"`
+			Peer string `json:"peer"`
+			Held []struct {
+				ID     string `json:"id"`
+				Reason string `json:"reason"`
+			} `json:"held"`
+		}
+		if json.Unmarshal(sc.Bytes(), &e) != nil || len(e.Held) == 0 {
+			continue
+		}
+		if t, err := time.Parse("2006-01-02T15:04:05Z", e.TS); err != nil || t.Before(cutoff) {
+			continue
+		}
+		for _, h := range e.Held {
+			k := e.Peer + " · " + h.Reason
+			counts[k]++
+			if msgs[k] == nil {
+				msgs[k] = map[string]bool{}
+			}
+			msgs[k][h.ID] = true
+		}
+	}
+	if len(counts) == 0 {
+		d.emitOK("nothing retained in the last 24h")
+		return
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		d.emitWarn("%s : %d hold(s) on %d message(s)", k, counts[k], len(msgs[k]))
+	}
+	d.info("a hold is a session that saw a message addressed elsewhere and left it; live-elsewhere is normal, unknown means nobody carries the target")
 }

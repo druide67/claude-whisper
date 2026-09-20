@@ -15,7 +15,7 @@ import (
 // List implements: whisper list [--sessions]. Shows each peer with its pending
 // inbox count and its cwd (local) or transport type (remote). --sessions adds
 // each peer's sessions with their titles (the addressable identities) —
-// anonymous sessions are called out (they cannot be targeted with -s), and so
+// untitled sessions are listed with the '#' id prefix that reaches them, and so
 // are the ones whose window is closed.
 func List(args []string) int {
 	showSessions := false
@@ -57,13 +57,15 @@ func List(args []string) int {
 				}
 				fmt.Printf("    └ session %q — CLOSED window (heartbeat only, no live process): -s will not reach it\n", s.title)
 			}
-			if anonymous > 0 {
-				closed := ""
-				if anonClosed > 0 {
-					closed = fmt.Sprintf(", %d of them closed", anonClosed)
-				}
-				fmt.Printf("    └ %d anonymous session(s)%s — not targetable (rename in the UI to address)\n", anonymous, closed)
+			// An untitled session is addressable by the start of its id — the
+			// same '#…' label the hook renders for it.
+			for _, id := range liveAnonymousIDs(ms, now, grace) {
+				fmt.Printf("    └ untitled session — reachable with: -s %s\n", id)
 			}
+			if anonClosed > 0 {
+				fmt.Printf("    └ %d untitled session(s) with a CLOSED window — -s will not reach them\n", anonClosed)
+			}
+			_ = anonymous
 		}
 	}
 	return 0

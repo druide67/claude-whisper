@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"github.com/druide67/claude-whisper/internal/msg"
+	"github.com/druide67/claude-whisper/internal/store"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,6 +159,80 @@ func TestSendWarnsWhenTheTargetTitleIsOnlyAClosedWindow(t *testing.T) {
 	if strings.Contains(errOut, "no live session") {
 		t.Errorf("an open window carrying the title must not be reported missing: %q", errOut)
 	}
+}
+
+// --- the send gate ------------------------------------------------------------
+
+// TestSendRefusesAnUnknownTitleOnlyWhenTheRegistryProvesCoverage: refusal only
+// on POSITIVE proof (live sessions visible, none carries the target), -F sends
+// anyway, and without proof the message goes with a warning.
+func TestSendRefusesAnUnknownTitleOnlyWhenTheRegistryProvesCoverage(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	bobProj := initPeer(t, "bob")
+	fakeRegistry(t, "sessBOB01", "anonBOB001")
+	t.Chdir(bobProj)
+	capture(t, ev("sessBOB01", "Refacto"), func() int { return CheckInbox(nil) })
+	capture(t, ev("anonBOB001", ""), func() int { return CheckInbox(nil) })
+
+	errOut, code := sendCap(t, "-f", "alice", "-s", "Nope", "bob", "anyone?")
+	if code == 0 || countInbox(p, "bob") != 0 {
+		t.Fatalf("a title nobody carries, while live sessions are proven, must be refused: code=%d inbox=%d", code, countInbox(p, "bob"))
+	}
+	for _, want := range []string{"refused", `"Refacto"`, "'#anonBOB0'", "-r <msg-id>", "-F"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("the refusal must teach the valid addresses (%s missing): %q", want, errOut)
+		}
+	}
+	if _, code := sendCap(t, "-f", "alice", "-s", "Nope", "-F", "bob", "anyone?"); code != 0 || countInbox(p, "bob") != 1 {
+		t.Errorf("-F must send anyway: code=%d inbox=%d", code, countInbox(p, "bob"))
+	}
+	drainInbox(t, p, "bob")
+	// A title that IS carried, and a prefix that IS carried: no gate at all.
+	if errOut, code := sendCap(t, "-f", "alice", "-s", "Refacto", "bob", "hi"); code != 0 || strings.Contains(errOut, "no live session") {
+		t.Errorf("a carried title passes silently: code=%d %q", code, errOut)
+	}
+	drainInbox(t, p, "bob")
+	if errOut, code := sendCap(t, "-f", "alice", "-s", "#anonBOB0", "bob", "hi"); code != 0 || strings.Contains(errOut, "no live session") {
+		t.Errorf("a carried prefix passes silently: code=%d %q", code, errOut)
+	}
+	if m := onlyMsgTitled(t, p, "bob", "#anonBOB0"); m == nil {
+		t.Error("the prefix must travel in the session field, untouched")
+	}
+	// The registry cannot see any process of bob: warning, and the message goes.
+	drainInbox(t, p, "bob")
+	fakeRegistry(t) // a registry that knows nobody
+	errOut, code = sendCap(t, "-f", "alice", "-s", "Nope", "bob", "anyone there, unproven?")
+	if code != 0 || countInbox(p, "bob") != 1 || !strings.Contains(errOut, "no live session") {
+		t.Errorf("without proof the old advisory applies and the message is queued: code=%d inbox=%d %q", code, countInbox(p, "bob"), errOut)
+	}
+}
+
+// TestSendGateNamesTheSendersOwnTitle: a -s that is the SENDER's own title is a
+// classic confusion; the refusal names it.
+func TestSendGateNamesTheSendersOwnTitle(t *testing.T) {
+	p := sandbox(t)
+	aliceProj := initPeer(t, "alice")
+	initPeer(t, "bob")
+	fakeRegistry(t, "sessBOB01", "sessALICE1")
+	heartbeat(t, p, "bob", "sessBOB01", "Refacto")
+	heartbeat(t, p, "alice", "sessALICE1", "My-Own-Title")
+	t.Chdir(aliceProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessALICE1")
+
+	errOut, code := sendCap(t, "-s", "My-Own-Title", "bob", "oops")
+	if code == 0 || !strings.Contains(errOut, "YOUR OWN session title") {
+		t.Errorf("the refusal must name the confusion: code=%d %q", code, errOut)
+	}
+}
+
+func onlyMsgTitled(t *testing.T, p store.Paths, peer, session string) *msg.Message {
+	t.Helper()
+	m := onlyMsg(t, p, peer)
+	if m == nil || m.Session != session {
+		return nil
+	}
+	return m
 }
 
 // --- the two ledgers ----------------------------------------------------------

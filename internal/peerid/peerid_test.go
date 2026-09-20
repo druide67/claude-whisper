@@ -55,3 +55,25 @@ func TestValidLengthBound(t *testing.T) {
 		t.Error("65-char peer-id must be rejected (path/sentinel key abuse)")
 	}
 }
+
+func TestAPrefixIsNotATitle(t *testing.T) {
+	for _, s := range []string{"#df308b76", "#df308b76-bc81-4a00", "#sessBOB01"} {
+		if !IsPrefix(s) || PrefixOf(s) != s[1:] {
+			t.Errorf("%q must parse as an id prefix", s)
+		}
+		if ValidateTitle(s) == nil {
+			t.Errorf("%q must be refused as a TITLE: the form is reserved for id prefixes", s)
+		}
+		if ValidateTarget(s) != nil {
+			t.Errorf("%q must be accepted as a TARGET", s)
+		}
+	}
+	for _, s := range []string{"#short", "#", "Ops", "#with space!", "# df308b76"} {
+		if IsPrefix(s) {
+			t.Errorf("%q is not an id prefix", s)
+		}
+	}
+	if ValidateTarget("Ops") != nil || ValidateTarget("*") == nil {
+		t.Error("ValidateTarget must accept a title and refuse the broadcast token like ValidateTitle does")
+	}
+}

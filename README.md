@@ -61,6 +61,7 @@ Repeat for each project with a unique peer-id (e.g. `backend`, `mobile`, `api`).
 | `whisper send <peer-id> "message"` | Send a message to a peer |
 | `whisper send -t <thread> <peer-id> "message"` | Send with a thread tag (e.g. `auth-refactor`) |
 | `whisper send -s <session-title> <peer-id> "message"` | Target ONE conversation of the peer (or `-s '*'` for all) |
+| `whisper send -s '#4f3a1c02' <peer-id> "message"` | Target an untitled conversation by the start of its id — the label the hook renders for it |
 | `whisper send -r <msg-id> <peer-id> "message"` | Reply to a message (tracks the reply chain, detects loops) |
 | `whisper broadcast "message"` | Send to all registered peers |
 | `whisper list` | List peers with inbox status |
@@ -142,9 +143,13 @@ whisper send -s '*' website "FYI everyone: deploy at 5pm"
 
 Only the session titled `SEO` sees the first message — the others aren't even shown it. `-s '*'` goes to every live session (archived once all have seen it). Without `-s`, nothing changes: first session to prompt takes the message.
 
-Delivery is exactly-once (atomic claim before rendering), and nothing is ever lost: a message targeting a title nobody carries waits, shows up in `whisper doctor`, and after 8 hours (`WHISPER_ROUTE_TIMEOUT`) is loudly handed to the next session as metadata. A reply that the tool addressed automatically doesn't even cost that: as soon as its addressee is known to be gone — or, failing that proof, past the same delay — it falls back to the peer level and is delivered in full, since nobody asked for that address in the first place. A conversation that is still running always keeps its own mail, however long it takes to come back. `whisper list --sessions` shows which sessions are addressable.
+Every delivered line names the conversation that wrote it — `> **website/SEO**`, or `> **website/#4f3a1c02**` for a session that was never renamed — so two conversations of one peer can no longer be mistaken for each other. **Both labels are addresses**: `-s SEO` reaches the titled one, `-s '#4f3a1c02'` reaches the untitled one by the start of its session id (`#` followed by 8+ characters of the id is reserved for that; it cannot be a title). Whatever a banner shows you, you can paste it into `-s`.
 
-Every delivered line names the conversation that wrote it — `> **website/SEO**`, or `> **website/#4f3a1c02**` for a session that was never renamed — so two conversations of one peer can no longer be mistaken for each other.
+Delivery is exactly-once (atomic claim before rendering), and nothing is ever lost. A message aimed at a session nobody carries waits, shows up in `whisper doctor` and in the sender's terminal, and after 8 hours (`WHISPER_ROUTE_TIMEOUT`) is delivered in full to the next conversation of the peer, under a banner saying where it was aimed. (`WHISPER_ESCALATE_MODE=metadata` restores the older behaviour, where an explicitly addressed message was handed over as metadata only — measured over a month, every such hand-over was a mis-typed address and none a deliberate withholding, so full delivery became the default.) A reply that the tool addressed automatically falls back as soon as its addressee is proven gone. A conversation that is still running always keeps its own mail, however long it takes to come back.
+
+`send` refuses an address nobody carries when it can prove that: the recipient has live sessions and none matches. The refusal lists what would reach — titles, `#` prefixes, `-r <msg-id>` — and `-F` sends anyway. When nothing can be proven (another machine, an isolated profile) it warns and sends. `whisper list --sessions` shows every addressable session, titled or not.
+
+Every prompt that holds an addressed message back writes why into `state/delivery.log` (`held`, one line per message, session and reason); `whisper doctor` sums them up, and relabels as `vanished` a pending sentinel whose message has left the disk without a trace.
 
 ### Autonomous wake-up — don't wait for the next prompt
 

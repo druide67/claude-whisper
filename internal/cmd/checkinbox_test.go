@@ -133,8 +133,9 @@ func TestPendingSentinelForAClosedWindow(t *testing.T) {
 	if !strings.Contains(string(b), "sessCLOSED1") {
 		t.Errorf("the sentinel must name the unreachable target: %s", b)
 	}
-	// An operator triaging the sentinel must know what happens next.
-	if !strings.Contains(string(b), "metadata only") {
+	// An operator triaging the sentinel must know what happens next — and the
+	// default fate of an explicit address is a full delivery.
+	if !strings.Contains(string(b), "in full") {
 		t.Errorf("the sentinel must say what the timeout will do with it: %s", b)
 	}
 	if countInbox(p, "bob") != 1 {
@@ -167,12 +168,10 @@ func TestNoPendingSentinelWhileTheTargetIsRunning(t *testing.T) {
 
 // --- expiry: automatic address vs deliberate address -------------------------
 
-// TestExplicitTargetKeepsTheMetadataOnlyEscalation guards the other side of the
-// convention (autoTargeted): a message carrying a `session` title chosen by the
-// operator still escalates as metadata only, EVEN when it also carries the
-// session id the routing obeyed. The operator picked a conversation on purpose;
-// only the tool's own default falls back to the peer level.
-func TestExplicitTargetKeepsTheMetadataOnlyEscalation(t *testing.T) {
+// TestMetadataModeRestoresTheOldFate: WHISPER_ESCALATE_MODE=metadata is the
+// two-way door back to the older contract — an operator-chosen `session`
+// escalates as metadata only, EVEN when it also carries the routed session id.
+func TestMetadataModeRestoresTheOldFate(t *testing.T) {
 	p := sandbox(t)
 	initPeer(t, "alice")
 	proj := initPeer(t, "bob")
@@ -182,15 +181,186 @@ func TestExplicitTargetKeepsTheMetadataOnlyEscalation(t *testing.T) {
 		SessionID: "sessGONE12", Session: "Ghost",
 	})
 	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
+	t.Setenv("WHISPER_ESCALATE_MODE", "metadata")
 	old := time.Now().Add(-2 * time.Hour)
 	_ = os.Chtimes(f, old, old)
 
 	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
 	if strings.Contains(out, "chosen-payload") {
-		t.Errorf("a deliberate address escalates as METADATA ONLY: %q", out)
+		t.Errorf("in metadata mode a deliberate address escalates as METADATA ONLY: %q", out)
 	}
 	if !strings.Contains(out, "undelivered") {
 		t.Errorf("escalation banner expected: %q", out)
+	}
+}
+
+// TestExplicitTargetPastTimeoutIsDeliveredInFullByDefault: an explicit address
+// whose target is not proven live is, past the timeout, delivered in full under
+// a banner naming where it was aimed — a mis-typed address costs a delay, not the content.
+func TestExplicitTargetPastTimeoutIsDeliveredInFullByDefault(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	f := putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-ff02", From: "alice", To: "bob", Content: "chosen-payload",
+		Session: "Ghost",
+	})
+	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
+	old := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(f, old, old)
+
+	out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "chosen-payload") {
+		t.Fatalf("the content must reach the reader: %q", out)
+	}
+	if !strings.Contains(out, "re-routed") || !strings.Contains(out, "Ghost") || !strings.Contains(out, "-s") {
+		t.Errorf("the banner must say the message was aimed elsewhere, by the sender: %q", out)
+	}
+	if strings.Contains(out, "undelivered") {
+		t.Errorf("no metadata-only banner in the default mode: %q", out)
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("a re-routed message is consumed")
+	}
+	b, _ := os.ReadFile(filepath.Join(p.State(), "delivery.log"))
+	if !strings.Contains(string(b), "(peer-level)") || strings.Contains(string(b), "(escalated)") {
+		t.Errorf("the journal must record a full peer-level delivery, not an escalation: %s", b)
+	}
+	if warns, _ := filepath.Glob(filepath.Join(p.Warnings(), "unrouted*.warn")); len(warns) != 0 {
+		t.Errorf("a full delivery ends the wait, no sentinel may survive: %v", warns)
+	}
+}
+
+// TestAProvenLiveTargetKeepsItsMailInBothModes: E5 changes the fate of a target
+// nobody can vouch for, never that of a conversation the registry proves is
+// running — that one keeps its mail however long it takes, in both modes.
+func TestAProvenLiveTargetKeepsItsMailInBothModes(t *testing.T) {
+	for _, mode := range []string{"full", "metadata"} {
+		t.Run(mode, func(t *testing.T) {
+			p := sandbox(t)
+			initPeer(t, "alice")
+			proj := initPeer(t, "bob")
+			t.Chdir(proj)
+			t.Setenv("WHISPER_ESCALATE_MODE", mode)
+			t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
+			fakeRegistry(t, "sessHERE12", "sessBUSY01")
+			heartbeat(t, p, "bob", "sessBUSY01", "Busy")
+			f := putMsg(t, p.Inbox("bob"), &msg.Message{
+				ID: "msg-1000-ff03", From: "alice", To: "bob", Content: "for-busy", Session: "Busy",
+			})
+			old := time.Now().Add(-48 * time.Hour)
+			_ = os.Chtimes(f, old, old)
+			out, _ := capture(t, ev("sessHERE12", ""), func() int { return CheckInbox(nil) })
+			if strings.Contains(out, "for-busy") || strings.Contains(out, "undelivered") {
+				t.Errorf("a running target keeps its mail: %q", out)
+			}
+			if countInbox(p, "bob") != 1 {
+				t.Error("the message must still be waiting for Busy")
+			}
+		})
+	}
+}
+
+// --- E3: '#' id-prefix addresses ---------------------------------------------
+
+// TestPrefixAddressReachesTheSessionWhoseIdItOpens: the hook renders an untitled
+// sender as `peer/#<8 chars of its id>`, and that label IS an address.
+func TestPrefixAddressReachesTheSessionWhoseIdItOpens(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-aa10", From: "alice", To: "bob", Content: "for-the-prefix", Session: "#sessBOB0",
+	})
+	out, _ := capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "for-the-prefix") {
+		t.Fatalf("the session whose id opens with the prefix must read it: %q", out)
+	}
+	if strings.Contains(out, "re-routed") {
+		t.Errorf("this is a direct delivery, not a fallback: %q", out)
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("a delivered message is consumed")
+	}
+}
+
+// TestPrefixNeverMatchesASiblingWithAnotherId: the other half — a sibling whose
+// id does not open with the prefix waits, writes the sentinel, and journals
+// the hold with its reason.
+func TestPrefixNeverMatchesASiblingWithAnotherId(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-aa11", From: "alice", To: "bob", Content: "for-the-prefix", Session: "#sessBOB0",
+	})
+	out, _ := capture(t, ev("sessOTHER1", ""), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "for-the-prefix") {
+		t.Fatalf("a sibling with another id must not read it: %q", out)
+	}
+	if countInbox(p, "bob") != 1 {
+		t.Fatal("the message must still be waiting")
+	}
+	warns, _ := filepath.Glob(filepath.Join(p.Warnings(), "unrouted-pending-*.warn"))
+	if len(warns) != 1 {
+		t.Fatalf("nobody carries the prefix: one sentinel expected, found %d", len(warns))
+	}
+	if b, _ := os.ReadFile(warns[0]); !strings.Contains(string(b), "#sessBOB0") {
+		t.Errorf("the sentinel must name the prefix: %s", b)
+	}
+	b, _ := os.ReadFile(filepath.Join(p.State(), "delivery.log"))
+	if !strings.Contains(string(b), `"reason":"target-prefix-unknown"`) {
+		t.Errorf("the hold must be journaled with its reason: %s", b)
+	}
+}
+
+// --- E1: the hold journal -----------------------------------------------------
+
+// TestHeldMessagesAreJournaledOncePerReason: a retained message is looked at on
+// every prompt; one line per look would drown the journal. One line per
+// (message, session, reason), and the memory dies with the message.
+func TestHeldMessagesAreJournaledOncePerReason(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1000-bb10", From: "alice", To: "bob", Content: "for-ops", Session: "Ops",
+	})
+	for i := 0; i < 3; i++ {
+		capture(t, ev("sessOTHER1", "Other"), func() int { return CheckInbox(nil) })
+	}
+	b, _ := os.ReadFile(filepath.Join(p.State(), "delivery.log"))
+	if n := strings.Count(string(b), `"reason":"target-title-unknown"`); n != 1 {
+		t.Fatalf("three looks, one hold line expected, got %d: %s", n, b)
+	}
+	if !fileExists(heldPath(p, "sessOTHER1")) {
+		t.Fatal("the dedup memory must live under run/held/<sid>.json")
+	}
+	// Ops shows up and reads it: the memory has nothing left to remember.
+	capture(t, ev("sessOPS0001", "Ops"), func() int { return CheckInbox(nil) })
+	capture(t, ev("sessOTHER1", "Other"), func() int { return CheckInbox(nil) })
+	if fileExists(heldPath(p, "sessOTHER1")) {
+		t.Error("a delivered message must leave the hold memory")
+	}
+}
+
+// TestARunThatHoldsNothingWritesNoHeldLine: the key is absent, not empty — a
+// reader of the journal tolerates absent keys, and a run that only delivered
+// must look exactly as it always did.
+func TestARunThatHoldsNothingWritesNoHeldLine(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-bb11", From: "alice", To: "bob", Content: "plain"})
+	capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) })
+	b, _ := os.ReadFile(filepath.Join(p.State(), "delivery.log"))
+	if strings.Contains(string(b), `"held"`) {
+		t.Errorf("no hold, no key: %s", b)
 	}
 }
 
