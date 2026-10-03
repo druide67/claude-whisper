@@ -77,7 +77,8 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 		if err := peerid.ValidateTarget(o.session); err != nil {
 			return errf(1, "Error: --session: %v", err)
 		}
-		if !gateSessionTarget(p, to, from, o.session, o.force) {
+		selfSID, selfTitle := senderIdentity(p, from)
+		if !gateSessionTarget(p, to, o.session, selfSID, selfTitle, o.force) {
 			return 1
 		}
 	}
@@ -126,11 +127,10 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 	if o.session == "" {
 		sessionID = autoReplyTarget(p, parent, to)
 	}
-	if o.session == "" && sessionID == "" {
-		adviseAmbiguousTarget(p, to)
-	}
-
 	fromSID, fromTitle := senderIdentity(p, from)
+	if o.session == "" && sessionID == "" {
+		adviseAmbiguousTarget(p, to, fromSID)
+	}
 
 	now := time.Now()
 	key := sendKey{
@@ -334,7 +334,7 @@ func autoReplyTarget(p store.Paths, parent *msg.Message, to string) string {
 			running = alive[sid]
 		}
 		if !running {
-			fmt.Fprintf(os.Stderr, "⚠️  whisper send: the session that sent %s is no longer running at %q — this reply goes peer-level (whoever prompts first reads it).\n", parent.ID, to)
+			fmt.Fprintf(os.Stderr, "⚠️  whisper send: the session that sent %s is no longer running at %q — this reply goes peer-level: the first session to prompt reads it, never the one that sends it.\n", parent.ID, to)
 			return ""
 		}
 	}
@@ -379,66 +379,85 @@ func provenRunning(ms *multi.State, now, grace int64) (alive map[string]bool, kn
 
 // --- send-time advisories ---------------------------------------------------
 
-// gateSessionTarget decides whether a -s target may leave: refused (exit 1, the
-// valid addresses listed) when the registry PROVES live sessions and none carries
-// it; a warning and a send when nothing can be proven. -F sends anyway.
-func gateSessionTarget(p store.Paths, to, from, target string, force bool) bool {
+// gateSessionTarget decides whether a -s target may leave: another running session
+// carrying it passes, a closed window carrying it waits for it, and the sender's
+// own session or an unknown target among proven running sessions is refused.
+func gateSessionTarget(p store.Paths, to, target, selfSID, selfTitle string, force bool) bool {
 	ms := multi.Load(p.MultiState(to))
 	now := time.Now().Unix()
 	grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
-	live, titles, anonymous := liveSessions(ms, now, grace)
+	alive, known := provenRunning(ms, now, grace)
 	prefix := peerid.PrefixOf(target)
-	for _, t := range titles {
-		if t == target {
-			return true
+	byOther, byClosed, others := false, false, 0
+	for sid, e := range ms.Sessions {
+		if now-e.LastSeen > grace || sid == selfSID {
+			continue
+		}
+		running := !known || alive[sid]
+		if running {
+			others++
+		}
+		if (prefix != "" && strings.HasPrefix(sid, prefix)) || (prefix == "" && e.Title == target) {
+			byOther = byOther || running
+			byClosed = byClosed || !running
 		}
 	}
-	if prefix != "" {
-		alive, known := provenRunning(ms, now, grace)
-		for sid, e := range ms.Sessions {
-			if strings.HasPrefix(sid, prefix) && now-e.LastSeen <= grace && (!known || alive[sid]) {
-				return true
-			}
-		}
+	if byOther {
+		return true
 	}
-	_, known := provenRunning(ms, now, grace)
-	hours := int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800)) / 3600
-	refuse := known && live > 0 && !force
-	if refuse {
-		fmt.Fprintf(os.Stderr, "Error: no live session of %q is titled %q — refused (nothing was queued).\n", to, target)
-	} else {
-		fmt.Fprintf(os.Stderr, "⚠️  whisper send: no live session of %q is titled %q — the message will wait (re-routed after %dh).\n",
-			to, target, hours)
-	}
-	if _, ownTitle := senderIdentity(p, from); ownTitle != "" && ownTitle == target {
-		fmt.Fprintf(os.Stderr, "    %q is YOUR OWN session title: -s names the RECIPIENT's session, -f the sender.\n", target)
-	}
-	if len(titles) > 0 {
-		fmt.Fprintf(os.Stderr, "    Live titled sessions: %s\n", strings.Join(quoteAll(titles), ", "))
-	}
-	if ids := liveAnonymousIDs(ms, now, grace); len(ids) > 0 {
-		fmt.Fprintf(os.Stderr, "    Untitled live sessions, addressable by id prefix: %s\n", strings.Join(ids, ", "))
-	} else if anonymous > 0 {
-		fmt.Fprintf(os.Stderr, "    Plus %d anonymous session(s) — a session must be renamed (UI pencil) to be targetable.\n", anonymous)
-	}
-	if refuse {
-		fmt.Fprintf(os.Stderr, "    Or answer one of its messages: whisper send -r <msg-id> %s \"…\" · or -F to send anyway.\n", to)
+	own := (selfTitle != "" && target == selfTitle) || (prefix != "" && selfSID != "" && strings.HasPrefix(selfSID, prefix))
+	fate := expiryFate(to)
+	switch {
+	case byClosed:
+		fmt.Fprintf(os.Stderr, "⚠️  whisper send: no live session of %q is titled %q: its window is closed, the message waits for it to reopen (%s).\n", to, target, fate)
+		return true
+	case own && !force:
+		fmt.Fprintf(os.Stderr, "Error: %q is YOUR OWN session — a message is never delivered back to the session that wrote it. Refused (nothing was queued).\n", target)
+		fmt.Fprintf(os.Stderr, "    -s names the RECIPIENT's session, -f the sender.\n")
+		listSiblings(ms, now, grace, selfSID, to)
+		return false
+	case known && others > 0 && !force:
+		fmt.Fprintf(os.Stderr, "Error: no session of %q is titled %q — refused (nothing was queued).\n", to, target)
+		listSiblings(ms, now, grace, selfSID, to)
+		fmt.Fprintf(os.Stderr, "    If %q is a window that is closed right now, -F queues the message until it reopens.\n", target)
 		return false
 	}
-	if force && known && live > 0 {
+	fmt.Fprintf(os.Stderr, "⚠️  whisper send: no live session of %q is titled %q — the message waits (%s).\n", to, target, fate)
+	if force && others > 0 {
 		fmt.Fprintf(os.Stderr, "    Sent anyway (-F).\n")
 	}
 	return true
 }
 
+// expiryFate says what the route timeout does to a message nobody takes, in the
+// words a sender needs: where it goes, and that it never comes back to them.
+func expiryFate(to string) string {
+	hours := int64(envInt("WHISPER_ROUTE_TIMEOUT", 28800)) / 3600
+	if escalateMode() == "metadata" {
+		return fmt.Sprintf("after %dh it is escalated to another session of %q as metadata only", hours, to)
+	}
+	return fmt.Sprintf("after %dh it goes in full to another session of %q, never back to you", hours, to)
+}
+
+// listSiblings prints the running sessions of `to` a sender may address, itself
+// excluded — titles first, then the '#' prefixes of the untitled ones.
+func listSiblings(ms *multi.State, now, grace int64, self, to string) {
+	_, titles, _ := liveSessions(ms, now, grace, self)
+	all := append(quoteAll(titles), liveAnonymousIDs(ms, now, grace, self)...)
+	if len(all) == 0 {
+		fmt.Fprintf(os.Stderr, "    No other session of %q is running.\n", to)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "    Running sessions you can address: %s\n", strings.Join(all, ", "))
+}
+
 // liveAnonymousIDs lists, as '#' + 8 characters, the running untitled sessions
-// of a peer — the same label the hook renders for them, so an operator can
-// paste it straight into -s.
-func liveAnonymousIDs(ms *multi.State, now, grace int64) []string {
+// of a peer other than `self` — the label the hook renders for them.
+func liveAnonymousIDs(ms *multi.State, now, grace int64, self string) []string {
 	alive, known := provenRunning(ms, now, grace)
 	var out []string
 	for sid, e := range ms.Sessions {
-		if e.Title != "" || now-e.LastSeen > grace || (known && !alive[sid]) {
+		if sid == self || e.Title != "" || now-e.LastSeen > grace || (known && !alive[sid]) {
 			continue
 		}
 		out = append(out, "'#"+truncRunes(sid, 8)+"'")
@@ -456,11 +475,16 @@ func liveAnonymousIDs(ms *multi.State, now, grace int64) []string {
 // and two sessions of one peer issuing contradictory production orders to the
 // same recipient inside 20 minutes. The message still goes out (exit 0) — this
 // is the symmetric counterpart of adviseSessionTarget, not a new refusal.
-func adviseAmbiguousTarget(p store.Paths, to string) {
+func adviseAmbiguousTarget(p store.Paths, to, self string) {
 	ms := multi.Load(p.MultiState(to))
 	now := time.Now().Unix()
 	grace := int64(envInt("WHISPER_SESSION_GRACE", 129600))
-	live, titles, anonymous := liveSessions(ms, now, grace)
+	live, titles, anonymous := liveSessions(ms, now, grace, self)
+	if _, mine := ms.Sessions[self]; mine && self != "" && live == 0 {
+		if _, known := provenRunning(ms, now, grace); known {
+			fmt.Fprintf(os.Stderr, "ℹ️  whisper send: no other session of %q is running — the message waits for the next one to prompt; it is never delivered back to you.\n", to)
+		}
+	}
 	if live < 2 {
 		return
 	}
@@ -489,12 +513,12 @@ func adviseAmbiguousTarget(p store.Paths, to string) {
 // The count is computed here rather than derived from LiveTitles: that helper
 // de-duplicates titles, while two sessions sharing one title are still TWO
 // candidate consumers.
-func liveSessions(ms *multi.State, now, grace int64) (live int, titles []string, anonymous int) {
+func liveSessions(ms *multi.State, now, grace int64, self string) (live int, titles []string, anonymous int) {
 	alive, known := provenRunning(ms, now, grace)
 	seen := map[string]bool{}
 	for sid, e := range ms.Sessions {
-		if now-e.LastSeen > grace {
-			continue
+		if now-e.LastSeen > grace || sid == self {
+			continue // too old, or the sender itself, which never receives its own mail
 		}
 		if known && !alive[sid] {
 			continue // heartbeat inside grace, but its window is closed

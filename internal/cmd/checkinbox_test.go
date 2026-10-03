@@ -633,3 +633,41 @@ func TestFallbackKeepsTheMessageIntact(t *testing.T) {
 		t.Error("the address it was aimed at is part of the audit trail — never erased")
 	}
 }
+
+// TestAMessageIsNeverDeliveredBackToItsAuthor: whatever its address, a message
+// written by a session of this peer skips that very session — peer-level, a
+// re-route past the timeout, or a broadcast — and a sibling reads it.
+func TestAMessageIsNeverDeliveredBackToItsAuthor(t *testing.T) {
+	p := sandbox(t)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
+	old := time.Now().Add(-2 * time.Hour)
+	for _, m := range []*msg.Message{
+		{ID: "msg-1000-own1", From: "bob", To: "bob", Content: "peer-level-own", FromSessionID: "sessAUTHOR1"},
+		{ID: "msg-1000-own2", From: "bob", To: "bob", Content: "expired-own", FromSessionID: "sessAUTHOR1", Session: "Ghost"},
+		{ID: "msg-1000-own3", From: "bob", To: "bob", Content: "star-own", FromSessionID: "sessAUTHOR1", Session: "*"},
+	} {
+		f := putMsg(t, p.Inbox("bob"), m)
+		_ = os.Chtimes(f, old, old)
+	}
+	out, _ := capture(t, ev("sessAUTHOR1", "Dev"), func() int { return CheckInbox(nil) })
+	for _, c := range []string{"peer-level-own", "expired-own", "star-own"} {
+		if strings.Contains(out, c) {
+			t.Errorf("the author must never get its own message back (%s): %q", c, out)
+		}
+	}
+	b, _ := os.ReadFile(filepath.Join(p.State(), "delivery.log"))
+	if strings.Count(string(b), `"reason":"own-message"`) != 3 {
+		t.Errorf("each skip is journaled once with its reason: %s", b)
+	}
+	out, _ = capture(t, ev("sessSIBLING", "SEO"), func() int { return CheckInbox(nil) })
+	for _, c := range []string{"peer-level-own", "expired-own", "star-own"} {
+		if !strings.Contains(out, c) {
+			t.Errorf("a sibling session reads it (%s): %q", c, out)
+		}
+	}
+	if countInbox(p, "bob") != 0 {
+		t.Error("once the sibling has read them, nothing is left: the author counts as having seen its own broadcast")
+	}
+}

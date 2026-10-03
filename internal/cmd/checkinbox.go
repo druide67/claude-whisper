@@ -393,6 +393,19 @@ func journal(p store.Paths, fields map[string]any) {
 // denies.
 func route(rc *runCtx, f string, m *msg.Message) action {
 	sid, title := m.Target()
+	// Never hand a message back to the session that wrote it: its author knows the
+	// content. A broadcast counts as seen by its author, and is archived only once
+	// another session has read it too — never while its author is its only reader.
+	if ownMessage(rc, m) {
+		if title == peerid.Broadcast && rc.consume {
+			rc.ms.MarkSeen(m.ID, rc.sid)
+			if len(rc.ms.Seen[m.ID]) > 1 {
+				tryArchiveMulti(rc, f, m.ID)
+			}
+		}
+		rc.hold(m, targetOf(m), "own-message")
+		return actSkip
+	}
 	// `returned_by` is NOT read here, deliberately: nothing in this binary
 	// writes it (the `whisper return` verb was withdrawn, 27/07/2026 review) and
 	// spoolDeposit refuses a deposit that carries one, so the only way a message
@@ -415,6 +428,22 @@ func route(rc *runCtx, f string, m *msg.Message) action {
 	default:
 		return routeByTitle(rc, f, m, peerid.NormalizeTitle(title))
 	}
+}
+
+// ownMessage reports whether this session wrote m. Same peer only: a session id
+// read from another peer's message says nothing about this one.
+func ownMessage(rc *runCtx, m *msg.Message) bool {
+	return rc.sid != "" && m.From == rc.peer && m.FromSessionID == rc.sid
+}
+
+// targetOf names a message's address for the hold journal.
+func targetOf(m *msg.Message) string {
+	if sid, title := m.Target(); sid != "" {
+		return sid
+	} else if title != "" {
+		return title
+	}
+	return "(any session)"
 }
 
 // escalateMode reads WHISPER_ESCALATE_MODE: "full" (default) or "metadata".

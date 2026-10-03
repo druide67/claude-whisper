@@ -141,7 +141,7 @@ func TestSendAmbiguityAdvisoryCountsOpenWindowsOnly(t *testing.T) {
 // and saying so at send time is the whole point of the advisory — the message
 // would otherwise wait 8 h and then escalate to metadata only.
 func TestSendWarnsWhenTheTargetTitleIsOnlyAClosedWindow(t *testing.T) {
-	sandbox(t)
+	p := sandbox(t)
 	initPeer(t, "alice")
 	bobProj := initPeer(t, "bob")
 	fakeRegistry(t, "sessBOB01")
@@ -150,9 +150,13 @@ func TestSendWarnsWhenTheTargetTitleIsOnlyAClosedWindow(t *testing.T) {
 	capture(t, ev("sessBOB01", "Refacto"), func() int { return CheckInbox(nil) })
 	capture(t, ev("sessBOB02", "Closed this morning"), func() int { return CheckInbox(nil) })
 
-	errOut, _ := sendCap(t, "-f", "alice", "-s", "Closed this morning", "bob", "still there?")
-	if !strings.Contains(errOut, "no live session") {
+	errOut, code := sendCap(t, "-f", "alice", "-s", "Closed this morning", "bob", "still there?")
+	if !strings.Contains(errOut, "window is closed") {
 		t.Errorf("a title whose window is closed must be flagged at send time: %q", errOut)
+	}
+	// A closed window is a real address, not a typo: the message is queued for it.
+	if code != 0 || countInbox(p, "bob") != 1 {
+		t.Errorf("a closed window must be queued, not refused: code=%d inbox=%d", code, countInbox(p, "bob"))
 	}
 	// …and an open one must stay quiet.
 	errOut, _ = sendCap(t, "-f", "alice", "-s", "Refacto", "bob", "still there?")
@@ -179,7 +183,7 @@ func TestSendRefusesAnUnknownTitleOnlyWhenTheRegistryProvesCoverage(t *testing.T
 	if code == 0 || countInbox(p, "bob") != 0 {
 		t.Fatalf("a title nobody carries, while live sessions are proven, must be refused: code=%d inbox=%d", code, countInbox(p, "bob"))
 	}
-	for _, want := range []string{"refused", `"Refacto"`, "'#anonBOB0'", "-r <msg-id>", "-F"} {
+	for _, want := range []string{"refused", `"Refacto"`, "'#anonBOB0'", "-F queues"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("the refusal must teach the valid addresses (%s missing): %q", want, errOut)
 		}
@@ -221,7 +225,7 @@ func TestSendGateNamesTheSendersOwnTitle(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessALICE1")
 
 	errOut, code := sendCap(t, "-s", "My-Own-Title", "bob", "oops")
-	if code == 0 || !strings.Contains(errOut, "YOUR OWN session title") {
+	if code == 0 || !strings.Contains(errOut, "YOUR OWN session") {
 		t.Errorf("the refusal must name the confusion: code=%d %q", code, errOut)
 	}
 }
@@ -233,6 +237,35 @@ func onlyMsgTitled(t *testing.T, p store.Paths, peer, session string) *msg.Messa
 		return nil
 	}
 	return m
+}
+
+// TestSendBetweenSessionsOfOnePeer: a session writing to a sibling of its own
+// peer may address a closed sibling, may not address itself, and is told when
+// nobody else is there to read.
+func TestSendBetweenSessionsOfOnePeer(t *testing.T) {
+	p := sandbox(t)
+	bobProj := initPeer(t, "bob")
+	fakeRegistry(t, "sessBOBDEV1") // only the sender's window is open
+	heartbeat(t, p, "bob", "sessBOBDEV1", "Dev")
+	heartbeat(t, p, "bob", "sessBOBSEO1", "SEO") // closed sibling
+	t.Chdir(bobProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessBOBDEV1")
+
+	errOut, code := sendCap(t, "-s", "Dev", "bob", "to myself")
+	if code == 0 || !strings.Contains(errOut, "YOUR OWN session") || countInbox(p, "bob") != 0 {
+		t.Errorf("addressing one's own session is refused: code=%d %q", code, errOut)
+	}
+	errOut, code = sendCap(t, "-s", "SEO", "bob", "for the closed sibling")
+	if code != 0 || !strings.Contains(errOut, "window is closed") || !strings.Contains(errOut, "never back to you") {
+		t.Errorf("a closed sibling is a valid address, queued with its fate named: code=%d %q", code, errOut)
+	}
+	errOut, code = sendCap(t, "bob", "for whoever comes next")
+	if code != 0 || !strings.Contains(errOut, "no other session of \"bob\" is running") {
+		t.Errorf("the sender must learn that nobody else is there to read: code=%d %q", code, errOut)
+	}
+	if strings.Contains(errOut, "live sessions and this message targets none") {
+		t.Errorf("the sender itself is not a candidate reader, so there is no ambiguity: %q", errOut)
+	}
 }
 
 // --- the two ledgers ----------------------------------------------------------

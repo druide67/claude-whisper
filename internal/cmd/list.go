@@ -59,7 +59,7 @@ func List(args []string) int {
 			}
 			// An untitled session is addressable by the start of its id — the
 			// same '#…' label the hook renders for it.
-			for _, id := range liveAnonymousIDs(ms, now, grace) {
+			for _, id := range liveAnonymousIDs(ms, now, grace, "") {
 				fmt.Printf("    └ untitled session — reachable with: -s %s\n", id)
 			}
 			if anonClosed > 0 {

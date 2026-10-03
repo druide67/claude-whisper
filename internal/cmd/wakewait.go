@@ -521,6 +521,9 @@ func scanForWake(p store.Paths, peer, sid string, announced map[string]bool, cac
 		if announced[m.ID] {
 			continue // hand-written file whose name disagrees with its id
 		}
+		if m.From == peer && m.FromSessionID == sid {
+			continue // its own message: delivery never hands it back, so no wake either
+		}
 		sessionID, title := m.Target()
 		switch {
 		case sessionID != "":
@@ -536,7 +539,12 @@ func scanForWake(p store.Paths, peer, sid string, announced map[string]bool, cac
 				return wakeScan{m: m, file: f, verdict: wakeMine}
 			}
 		case title != "":
-			if myTitle != "" && peerid.NormalizeTitle(title) == myTitle {
+			t := peerid.NormalizeTitle(title)
+			if pre := peerid.PrefixOf(t); pre != "" {
+				if strings.HasPrefix(sid, pre) {
+					return wakeScan{m: m, file: f, verdict: wakeMine}
+				}
+			} else if myTitle != "" && t == myTitle {
 				return wakeScan{m: m, file: f, verdict: wakeMine}
 			}
 		default:

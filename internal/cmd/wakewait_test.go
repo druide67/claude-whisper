@@ -271,3 +271,35 @@ func TestWakeWaitWarnsOnAnUnknownSurface(t *testing.T) {
 		t.Error("a resolved condition must clear its sentinel")
 	}
 }
+
+// TestWakeIgnoresItsOwnMessage: a session alone on its peer sends to that peer;
+// delivery will never hand the message back, so the watcher must not wake it.
+func TestWakeIgnoresItsOwnMessage(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1753500004-e5e5", From: "bob", To: "bob", Content: "written by me",
+		Priority: "normal", TTL: 3600, FromSessionID: testSID,
+	})
+	if _, code := armWatcher(t, "bob"); code != 0 {
+		t.Errorf("its own message must not wake the session that wrote it (got %d)", code)
+	}
+}
+
+// TestWakeWakesForAnIdPrefixAddress: '#' + the start of this session's id is an
+// address delivery honours, so the watcher must wake for it too.
+func TestWakeWakesForAnIdPrefixAddress(t *testing.T) {
+	p := sandbox(t)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	putMsg(t, p.Inbox("bob"), &msg.Message{
+		ID: "msg-1753500005-f6f6", From: "alice", To: "bob", Content: "by prefix",
+		Priority: "normal", TTL: 3600, Session: "#aaaaaaaa",
+	})
+	if _, code := armWatcher(t, "bob"); code != 2 {
+		t.Errorf("a '#' prefix of this session's id must wake it (got %d)", code)
+	}
+}
