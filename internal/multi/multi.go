@@ -38,6 +38,26 @@ type State struct {
 	// for an untitled session. Empty = the oldest running session holds it.
 	HolderTitle string `json:"holder_title,omitempty"`
 	HolderSID   string `json:"holder_sid,omitempty"`
+	// Threads: thread -> the session of this peer that last sent or read in it.
+	Threads map[string]*ThreadOwner `json:"threads,omitempty"`
+}
+
+// ThreadOwner is the session that currently carries a thread for its peer.
+type ThreadOwner struct {
+	SID string `json:"sid"`
+	At  int64  `json:"at"`
+}
+
+// OwnThread records that sid now carries thread. Oversized names are ignored:
+// they come from the network and become map keys.
+func (s *State) OwnThread(thread, sid string, now int64) {
+	if thread == "" || sid == "" || len(thread) > 128 {
+		return
+	}
+	if s.Threads == nil {
+		s.Threads = map[string]*ThreadOwner{}
+	}
+	s.Threads[thread] = &ThreadOwner{SID: sid, At: now}
 }
 
 func newState() *State {
@@ -118,6 +138,11 @@ func (s *State) GC(now, grace int64) (dropped []string) {
 		if now-e.LastSeen > grace {
 			delete(s.Sessions, sid)
 			dropped = append(dropped, sid)
+			for th, o := range s.Threads {
+				if o == nil || o.SID == sid {
+					delete(s.Threads, th)
+				}
+			}
 			for id, seers := range s.Seen {
 				s.Seen[id] = remove(seers, sid)
 				if len(s.Seen[id]) == 0 {

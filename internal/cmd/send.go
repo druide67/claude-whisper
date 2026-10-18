@@ -119,6 +119,9 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 	hop := 0
 	if parent != nil {
 		hop = parent.HopCount + 1
+		if o.thread == "" {
+			o.thread = parent.Thread // a reply stays in its thread
+		}
 	}
 
 	// Routing target. An explicit -s from the operator always wins; otherwise a
@@ -184,6 +187,7 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 		return errf(1, "Error: write message: %v", err)
 	}
 	dedup.commit() // queued for real: only now may it block an identical retry
+	ownSentThread(p, from, fromSID, o.thread)
 
 	info := ""
 	if o.thread != "" {
@@ -191,6 +195,25 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 	}
 	fmt.Printf("📤 whisper → %s%s: sent (%s)\n", to, info, id)
 	return 0
+}
+
+// ownSentThread records, in the sender's own registry, that its session now
+// carries the thread it wrote in — so the answer finds it, not a sibling.
+func ownSentThread(p store.Paths, from, sid, thread string) {
+	if thread == "" || sid == "" {
+		return
+	}
+	release, err := store.Lock(p.MultiState(from))
+	if err != nil {
+		return
+	}
+	defer release()
+	ms := multi.Load(p.MultiState(from))
+	if ms.Sessions[sid] == nil {
+		return // a session the hook never saw cannot be routed to anyway
+	}
+	ms.OwnThread(thread, sid, time.Now().Unix())
+	_ = multi.Save(p.MultiState(from), ms)
 }
 
 func parseSendFlags(args []string, o *sendOpts) ([]string, error) {

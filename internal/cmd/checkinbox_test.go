@@ -760,3 +760,48 @@ func TestHolderCommandDesignatesAndExplains(t *testing.T) {
 		t.Errorf("--clear returns to the default: %q", out)
 	}
 }
+
+// TestThreadMailFindsTheSessionCarryingTheThread: unaddressed mail of a thread
+// goes to the session that last read or wrote in it, not to the holder; a
+// closed carrier keeps it until the timeout, then the holder takes it.
+func TestThreadMailFindsTheSessionCarryingTheThread(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	fakeRegistry(t, "sessMAIN01", "sessSIDE01")
+	heartbeatAt(t, p, "bob", "sessMAIN01", "Main", 100) // holder
+	heartbeatAt(t, p, "bob", "sessSIDE01", "Side", 200)
+	main := func() string {
+		o, _ := capture(t, ev("sessMAIN01", "Main"), func() int { return CheckInbox(nil) })
+		return o
+	}
+	side := func() string {
+		o, _ := capture(t, ev("sessSIDE01", "Side"), func() int { return CheckInbox(nil) })
+		return o
+	}
+
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-th01", From: "alice", To: "bob", Content: "opens", Session: "Side", Thread: "salles"})
+	if out := side(); !strings.Contains(out, "opens") {
+		t.Fatalf("setup: Side reads its addressed message: %q", out)
+	}
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-th02", From: "alice", To: "bob", Content: "follow-up", Thread: "salles"})
+	if out := main(); strings.Contains(out, "follow-up") {
+		t.Fatalf("the holder must not take a thread another session carries: %q", out)
+	}
+	if out := side(); !strings.Contains(out, "follow-up") {
+		t.Fatalf("the session carrying the thread reads its follow-up: %q", out)
+	}
+
+	fakeRegistry(t, "sessMAIN01") // Side's window closes
+	f := putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-th03", From: "alice", To: "bob", Content: "late", Thread: "salles"})
+	if out := main(); strings.Contains(out, "late") {
+		t.Fatalf("a closed carrier keeps its thread until the timeout: %q", out)
+	}
+	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
+	old := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(f, old, old)
+	if out := main(); !strings.Contains(out, "late") || !strings.Contains(out, `thread "salles"`) {
+		t.Fatalf("past the timeout the holder takes it, told whose thread it was: %q", out)
+	}
+}

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"github.com/druide67/claude-whisper/internal/msg"
+	"github.com/druide67/claude-whisper/internal/multi"
 	"github.com/druide67/claude-whisper/internal/store"
 	"os"
 	"path/filepath"
@@ -326,5 +327,30 @@ func TestDedupLedgerOnlyRemembersMessagesThatWereQueued(t *testing.T) {
 	}
 	if n := strings.Count(string(b), `"key"`); n != 1 {
 		t.Errorf("only the accepted send belongs in the ledger, found %d entries: %s", n, b)
+	}
+}
+
+// TestSendRecordsWhoCarriesTheThread: a session writing in a thread becomes its
+// carrier for its own peer, and a reply inherits its parent's thread.
+func TestSendRecordsWhoCarriesTheThread(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	bobProj := initPeer(t, "bob")
+	heartbeat(t, p, "bob", "sessBOBTH1", "Dev")
+	t.Chdir(bobProj)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessBOBTH1")
+	if _, code := sendCap(t, "-t", "salles", "alice", "question"); code != 0 {
+		t.Fatal("send failed")
+	}
+	if o := multi.Load(p.MultiState("bob")).Threads["salles"]; o == nil || o.SID != "sessBOBTH1" {
+		t.Fatalf("the sending session must carry the thread: %+v", o)
+	}
+	parent := onlyMsg(t, p, "alice")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	if errOut, code := sendCap(t, "-f", "alice", "-r", parent.ID, "bob", "reply"); code != 0 {
+		t.Fatalf("reply failed: %s", errOut)
+	}
+	if m := onlyMsg(t, p, "bob"); m == nil || m.Thread != "salles" {
+		t.Errorf("a reply stays in its parent's thread: %+v", m)
 	}
 }

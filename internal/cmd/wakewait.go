@@ -548,6 +548,12 @@ func scanForWake(p store.Paths, peer, sid string, announced map[string]bool, cac
 				return wakeScan{m: m, file: f, verdict: wakeMine}
 			}
 		default:
+			if owner := threadOwner(ms, m, peer, now, grace); owner != "" {
+				if owner == sid {
+					return wakeScan{m: m, file: f, verdict: wakeMine}
+				}
+				continue // the thread is carried by another session of this peer
+			}
 			if alive, known := cache.aliveSet(ms, sid, now, grace); known {
 				author := ""
 				if m.From == peer {

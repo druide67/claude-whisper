@@ -280,6 +280,7 @@ func CheckInbox(args []string) int {
 			}
 			archiveClaimed(rc, claimed, it.m)
 			consumed = append(consumed, it.m.ID)
+			rc.ms.OwnThread(it.m.Thread, rc.sid, rc.now)
 		case actFallback:
 			claimed, ok := claim(rc, it.f)
 			if !ok {
@@ -287,6 +288,7 @@ func CheckInbox(args []string) int {
 			}
 			archiveClaimed(rc, claimed, it.m)
 			consumed = append(consumed, it.m.ID+"(peer-level)")
+			rc.ms.OwnThread(it.m.Thread, rc.sid, rc.now)
 			// Delivered in full: the wait this sentinel reported is over.
 			warn.Clear(p, "unrouted-pending", msgKey(it.f))
 		case actEscalate:
@@ -418,6 +420,9 @@ func route(rc *runCtx, f string, m *msg.Message) action {
 	case sid != "":
 		act = routeByID(rc, f, m, sid)
 	case title == "":
+		if owner := threadOwner(rc.ms, m, rc.peer, rc.now, rc.grace); owner != "" {
+			return routeByThread(rc, f, m, owner)
+		}
 		act = actClaim // consume-once via claim (uniform exactly-once)
 		if !rc.consume {
 			act = actRender
@@ -434,6 +439,43 @@ func route(rc *runCtx, f string, m *msg.Message) action {
 		return rc.toHolder(m, act) // a re-route is peer-level mail too
 	}
 	return act
+}
+
+// threadOwner returns the session of this peer that carries m's thread (the last
+// to send or read in it) while the registry still knows it — never m's author.
+func threadOwner(ms *multi.State, m *msg.Message, peer string, now, grace int64) string {
+	o := ms.Threads[m.Thread]
+	if m.Thread == "" || o == nil {
+		return ""
+	}
+	if e := ms.Sessions[o.SID]; e == nil || now-e.LastSeen > grace {
+		return ""
+	}
+	if m.From == peer && m.FromSessionID == o.SID {
+		return ""
+	}
+	return o.SID
+}
+
+// routeByThread gives unaddressed mail of a known thread to the session carrying
+// it; a closed carrier keeps it until the route timeout, then the holder takes it.
+func routeByThread(rc *runCtx, f string, m *msg.Message, owner string) action {
+	if !rc.consume {
+		return actSkip // owned mail waits for a prompt, like any addressed message
+	}
+	if rc.sid == owner {
+		return actClaim
+	}
+	label := "thread " + truncRunes(m.Thread, 64)
+	if alive, known := rc.runningTargets(); known && alive[owner] {
+		rc.hold(m, label, "thread-owner-elsewhere")
+		return actSkip
+	}
+	if expiredTargeted(rc, f) {
+		return rc.toHolder(m, actFallback)
+	}
+	rc.hold(m, label, "thread-owner-closed")
+	return actSkip
 }
 
 // toHolder lets mail that no address settles through in the peer's holder
@@ -926,6 +968,10 @@ func fallbackBanner(rc *runCtx, f string, m *msg.Message) string {
 	reason := fmt.Sprintf("never took it in %dh", (rc.now-mtimeOf(f))/3600)
 	if sid, _ := m.Target(); sid != "" && rc.provenGone(sid) {
 		reason = "is no longer running"
+	}
+	if sid, title := m.Target(); sid == "" && title == "" {
+		return fmt.Sprintf("\n> ↩ **re-routed**: thread %q is carried by another session of this peer, which never took it in %dh — delivered here instead, in full.",
+			truncRunes(m.Thread, 64), (rc.now-mtimeOf(f))/3600)
 	}
 	how := "auto-addressed"
 	if !autoTargeted(m) {

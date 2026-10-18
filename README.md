@@ -141,7 +141,7 @@ whisper send -s "SEO" website "the sitemap question is for you"
 whisper send -s '*' website "FYI everyone: deploy at 5pm"
 ```
 
-Only the session titled `SEO` sees the first message — the others aren't even shown it. `-s '*'` goes to every live session (archived once all have seen it). Without `-s`, the message goes to the project's **mailbox holder**: the conversation you designated with `whisper holder <title>` (or `whisper holder me` from inside it), otherwise the oldest one still open. A side conversation opened in the same folder never eats the main one's mail.
+Only the session titled `SEO` sees the first message — the others aren't even shown it. `-s '*'` goes to every live session (archived once all have seen it). Without `-s`, the message goes to the project's **mailbox holder**: the conversation you designated with `whisper holder <title>` (or `whisper holder me` from inside it), otherwise the oldest one still open. A side conversation opened in the same folder never eats the main one's mail. A message in a thread (`-t`, inherited by replies) goes to the conversation that last wrote or read in that thread, and waits for it if its window is closed.
 
 Every delivered line names the conversation that wrote it — `> **website/SEO**`, or `> **website/#4f3a1c02**` for a session that was never renamed — so two conversations of one peer can no longer be mistaken for each other. **Both labels are addresses**: `-s SEO` reaches the titled one, `-s '#4f3a1c02'` reaches the untitled one by the start of its session id (`#` followed by 8+ characters of the id is reserved for that; it cannot be a title). Whatever a banner shows you, you can paste it into `-s`.
 
