@@ -63,30 +63,42 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool) {
 
 // --- the refusal that matters ----------------------------------------------
 
-// A message addressed to the PEER while two conversations are running is a
-// coin toss (measured 26/07/2026: 33 % of verifiable deliveries reached the
-// wrong session of the right peer). Passive delivery at least loses that race
-// to a human who is reading; a watcher must not automate the draw.
-func TestWakeRefusesToWakeOnAnAmbiguousTarget(t *testing.T) {
+// With two conversations running, unaddressed mail belongs to ONE of them, the
+// mailbox holder: it is woken, the other is not, and nothing is ambiguous.
+func TestWakeWakesOnlyTheHolderForPeerLevelMail(t *testing.T) {
 	p := sandbox(t)
 	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
 	fakeRegistry(t, testSID, otherSID)
 	proj := initPeer(t, "bob")
 	t.Chdir(proj)
-	heartbeat(t, p, "bob", testSID, "one")
-	heartbeat(t, p, "bob", otherSID, "two")
+	heartbeatAt(t, p, "bob", otherSID, "two", 100) // the oldest: holds the mailbox
+	heartbeatAt(t, p, "bob", testSID, "one", 200)
 	capture(t, "", func() int { return Send([]string{"-f", "alice", "bob", "who is this for?"}) })
 
-	out, code := armWatcher(t, "bob")
-
-	if code == 2 {
-		t.Fatalf("an untargeted message must NOT wake one of two running sessions: %s", out)
+	if out, code := armWatcher(t, "bob"); code == 2 {
+		t.Fatalf("the session that does not hold the mailbox must not be woken: %s", out)
 	}
-	if !fileExists(filepath.Join(p.Warnings(), "wake-ambiguous-bob.warn")) {
-		t.Error("the refusal must be on the record (wake-ambiguous sentinel)")
+	if fileExists(filepath.Join(p.Warnings(), "wake-ambiguous-bob.warn")) {
+		t.Error("with a holder the target is not ambiguous")
 	}
 	if countInbox(p, "bob") != 1 {
-		t.Error("refusing to wake must leave the message pending for passive delivery")
+		t.Error("the message must still be pending for the holder")
+	}
+	capture(t, "", func() int { return Holder([]string{"me"}) })
+	if _, code := armWatcher(t, "bob"); code != 2 {
+		t.Errorf("once designated holder, this session must be woken (got %d)", code)
+	}
+}
+
+// heartbeatAt records a session with a chosen first heartbeat, which decides
+// who is the oldest running session.
+func heartbeatAt(t *testing.T, p store.Paths, peer, sid, title string, first int64) {
+	t.Helper()
+	ms := multi.Load(p.MultiState(peer))
+	ms.Heartbeat(sid, title, time.Now().Unix())
+	ms.Sessions[sid].FirstSeen = first
+	if err := multi.Save(p.MultiState(peer), ms); err != nil {
+		t.Fatal(err)
 	}
 }
 

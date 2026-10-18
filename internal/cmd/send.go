@@ -488,7 +488,13 @@ func adviseAmbiguousTarget(p store.Paths, to, self string) {
 	if live < 2 {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "⚠️  whisper send: %q has %d live sessions and this message targets none — whichever one submits a prompt first consumes it.\n", to, live)
+	if alive, known := provenRunning(ms, now, grace); known {
+		if h := peerHolder(ms, alive, self); h != "" {
+			fmt.Fprintf(os.Stderr, "ℹ️  whisper send: %q has %d live sessions; this message goes to %s, the one that holds its mailbox (whisper holder changes it).\n", to, live, holderLabel(ms, h))
+		}
+	} else {
+		fmt.Fprintf(os.Stderr, "⚠️  whisper send: %q has %d live sessions and this message targets none — whichever one submits a prompt first consumes it.\n", to, live)
+	}
 	if len(titles) > 0 {
 		fmt.Fprintf(os.Stderr, "    Addressable by title: %s — target one with: whisper send -s %q %s \"…\"\n",
 			strings.Join(quoteAll(titles), ", "), titles[0], to)

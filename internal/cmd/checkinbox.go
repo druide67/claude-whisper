@@ -413,21 +413,46 @@ func route(rc *runCtx, f string, m *msg.Message) action {
 	// list of session ids — which travel in clear in from_session_id and in the
 	// banners — could suppress a delivery. Delivery is decided by the address
 	// alone.
+	var act action
 	switch {
 	case sid != "":
-		return routeByID(rc, f, m, sid)
+		act = routeByID(rc, f, m, sid)
 	case title == "":
+		act = actClaim // consume-once via claim (uniform exactly-once)
 		if !rc.consume {
-			return actRender
+			act = actRender
 		}
-		return actClaim // consume-once via claim (uniform exactly-once)
+		return rc.toHolder(m, act)
 	case title == peerid.Broadcast:
 		return routeStar(rc, f, m)
 	case peerid.IsPrefix(peerid.NormalizeTitle(title)):
-		return routeByPrefix(rc, f, m, peerid.PrefixOf(peerid.NormalizeTitle(title)))
+		act = routeByPrefix(rc, f, m, peerid.PrefixOf(peerid.NormalizeTitle(title)))
 	default:
-		return routeByTitle(rc, f, m, peerid.NormalizeTitle(title))
+		act = routeByTitle(rc, f, m, peerid.NormalizeTitle(title))
 	}
+	if act == actFallback || act == actEscalate {
+		return rc.toHolder(m, act) // a re-route is peer-level mail too
+	}
+	return act
+}
+
+// toHolder lets mail that no address settles through in the peer's holder
+// session only (peerHolder); elsewhere it is held, never taken. When the
+// registry cannot tell who runs, the first consuming session takes it as before.
+func (rc *runCtx) toHolder(m *msg.Message, act action) action {
+	alive, known := rc.runningTargets()
+	if !known || rc.sid == "" {
+		return act
+	}
+	author := ""
+	if m.From == rc.peer {
+		author = m.FromSessionID
+	}
+	if h := peerHolder(rc.ms, alive, author); h != "" && h != rc.sid {
+		rc.hold(m, targetOf(m), "not-holder")
+		return actSkip
+	}
+	return act
 }
 
 // ownMessage reports whether this session wrote m. Same peer only: a session id

@@ -50,9 +50,17 @@ func List(args []string) int {
 		if showSessions {
 			ms := multi.Load(p.MultiState(id))
 			titled, anonymous, anonClosed := listedSessions(ms, now, grace)
+			holder := ""
+			if alive, known := provenRunning(ms, now, grace); known && len(alive) > 1 {
+				holder = holderLabel(ms, peerHolder(ms, alive, ""))
+			}
 			for _, s := range titled {
 				if s.running {
-					fmt.Printf("    └ session %q\n", s.title)
+					mark := ""
+					if fmt.Sprintf("%q", s.title) == holder {
+						mark = " — holder: takes the unaddressed mail"
+					}
+					fmt.Printf("    └ session %q%s\n", s.title, mark)
 					continue
 				}
 				fmt.Printf("    └ session %q — CLOSED window (heartbeat only, no live process): -s will not reach it\n", s.title)
@@ -60,7 +68,11 @@ func List(args []string) int {
 			// An untitled session is addressable by the start of its id — the
 			// same '#…' label the hook renders for it.
 			for _, id := range liveAnonymousIDs(ms, now, grace, "") {
-				fmt.Printf("    └ untitled session — reachable with: -s %s\n", id)
+				mark := ""
+				if id == holder {
+					mark = " — holder: takes the unaddressed mail"
+				}
+				fmt.Printf("    └ untitled session — reachable with: -s %s%s\n", id, mark)
 			}
 			if anonClosed > 0 {
 				fmt.Printf("    └ %d untitled session(s) with a CLOSED window — -s will not reach them\n", anonClosed)

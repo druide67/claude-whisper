@@ -41,6 +41,7 @@ func run(argv0 string, args []string) int {
 		"wake-wait":    cmd.WakeWait,
 		"spool-server": cmd.SpoolServer,
 		"doctor":       cmd.Doctor,
+		"holder":       cmd.Holder,
 	}[name]
 	if !ok {
 		switch name {
@@ -68,6 +69,9 @@ Commands:
   init <peer-id> [project-dir] [--wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]
   rehome <wrong-peer> <correct-peer> [--yes]
   doctor [--fix] [--yes] [--list-orphans]
+  holder [--peer P] [<title> | '#idprefix' | me | --clear]
+                         (which session of the peer takes the mail no
+                          address settles: designated, else oldest running)
   wake [on|off|status|reset [<session-id>|--all]]
                          (autonomous wake: arm, kill switch, who is watching,
                           and clear a session locked out by the wake budget)

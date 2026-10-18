@@ -24,6 +24,9 @@ type Session struct {
 	// message sent to the OLD title BEFORE the rename can still find me.
 	PrevTitle string `json:"prev_title,omitempty"`
 	RenamedAt int64  `json:"renamed_at,omitempty"`
+	// FirstSeen is the first heartbeat of this sid: the oldest running session
+	// holds the peer's mailbox unless one is designated.
+	FirstSeen int64 `json:"first_seen,omitempty"`
 }
 
 // State is the per-peer session registry + broadcast journal.
@@ -31,6 +34,10 @@ type State struct {
 	Sessions map[string]*Session `json:"sessions"`
 	// Seen: message-id -> sids that rendered it. Only used for '*' messages.
 	Seen map[string][]string `json:"seen"`
+	// The designated mailbox holder (`whisper holder`): a title, or a session id
+	// for an untitled session. Empty = the oldest running session holds it.
+	HolderTitle string `json:"holder_title,omitempty"`
+	HolderSID   string `json:"holder_sid,omitempty"`
 }
 
 func newState() *State {
@@ -72,6 +79,9 @@ func (s *State) Heartbeat(sid, title string, now int64) {
 	if e == nil {
 		e = &Session{}
 		s.Sessions[sid] = e
+	}
+	if e.FirstSeen == 0 {
+		e.FirstSeen = now
 	}
 	if title != e.Title {
 		if e.Title != "" {

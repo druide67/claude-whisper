@@ -671,3 +671,92 @@ func TestAMessageIsNeverDeliveredBackToItsAuthor(t *testing.T) {
 		t.Error("once the sibling has read them, nothing is left: the author counts as having seen its own broadcast")
 	}
 }
+
+// TestUnaddressedMailGoesToTheHolderOnly: unaddressed mail and re-routes go to
+// one session — the designated holder if it runs, else the oldest running one,
+// never the message's author.
+func TestUnaddressedMailGoesToTheHolderOnly(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	fakeRegistry(t, "sessMAIN01", "sessSIDE01")
+	heartbeatAt(t, p, "bob", "sessMAIN01", "Main", 100)
+	heartbeatAt(t, p, "bob", "sessSIDE01", "Side", 200)
+	main := func() string {
+		o, _ := capture(t, ev("sessMAIN01", "Main"), func() int { return CheckInbox(nil) })
+		return o
+	}
+	side := func() string {
+		o, _ := capture(t, ev("sessSIDE01", "Side"), func() int { return CheckInbox(nil) })
+		return o
+	}
+
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-ho01", From: "alice", To: "bob", Content: "to-the-oldest"})
+	if out := side(); strings.Contains(out, "to-the-oldest") {
+		t.Fatalf("a side session must not take the mailbox's mail: %q", out)
+	}
+	if out := main(); !strings.Contains(out, "to-the-oldest") {
+		t.Fatalf("the oldest running session holds the mailbox: %q", out)
+	}
+	b, _ := os.ReadFile(filepath.Join(p.State(), "delivery.log"))
+	if !strings.Contains(string(b), `"reason":"not-holder"`) {
+		t.Errorf("the side session's hold must be journaled: %s", b)
+	}
+
+	capture(t, "", func() int { return Holder([]string{"Side"}) })
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-ho02", From: "alice", To: "bob", Content: "to-the-designated"})
+	if out := main(); strings.Contains(out, "to-the-designated") {
+		t.Fatalf("a designated holder wins over age: %q", out)
+	}
+	if out := side(); !strings.Contains(out, "to-the-designated") {
+		t.Fatalf("the designated holder takes it: %q", out)
+	}
+
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-ho03", From: "bob", To: "bob", Content: "from-the-holder", FromSessionID: "sessSIDE01"})
+	if out := main(); !strings.Contains(out, "from-the-holder") {
+		t.Fatalf("the author is never its own holder: the next session takes it: %q", out)
+	}
+
+	capture(t, "", func() int { return Holder([]string{"--clear"}) })
+	t.Setenv("WHISPER_ROUTE_TIMEOUT", "0")
+	f := putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-ho04", From: "alice", To: "bob", Content: "rerouted", Session: "Ghost"})
+	old := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(f, old, old)
+	if out := side(); strings.Contains(out, "rerouted") {
+		t.Fatalf("a re-route is peer-level mail: only the holder takes it: %q", out)
+	}
+	if out := main(); !strings.Contains(out, "rerouted") || !strings.Contains(out, "re-routed") {
+		t.Fatalf("the holder takes the re-route: %q", out)
+	}
+
+	fakeRegistry(t, "sessSIDE01") // Main closes: the mailbox moves on
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-ho05", From: "alice", To: "bob", Content: "after-close"})
+	if out := side(); !strings.Contains(out, "after-close") {
+		t.Fatalf("when the holder closes, the oldest running session takes over: %q", out)
+	}
+}
+
+// TestHolderCommandDesignatesAndExplains: the command says who takes the mail
+// now, accepts a '#' prefix only when it is unambiguous, and can be cleared.
+func TestHolderCommandDesignatesAndExplains(t *testing.T) {
+	p := sandbox(t)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	fakeRegistry(t, "sessMAIN01", "sessSIDE01")
+	heartbeatAt(t, p, "bob", "sessMAIN01", "Main", 100)
+	heartbeatAt(t, p, "bob", "sessSIDE01", "", 200)
+
+	if out, _ := capture(t, "", func() int { return Holder(nil) }); !strings.Contains(out, `"Main" takes it`) {
+		t.Errorf("by default the oldest running session takes it: %q", out)
+	}
+	if out, code := capture(t, "", func() int { return Holder([]string{"#sessSIDE"}) }); code != 0 || !strings.Contains(out, "'#sessSIDE' takes it") {
+		t.Errorf("an unambiguous prefix designates an untitled session: code=%d %q", code, out)
+	}
+	if _, code := capture(t, "", func() int { return Holder([]string{"#sessXXXX"}) }); code == 0 {
+		t.Error("a prefix matching no session must be refused")
+	}
+	if out, _ := capture(t, "", func() int { return Holder([]string{"--clear"}) }); !strings.Contains(out, "no designated holder") {
+		t.Errorf("--clear returns to the default: %q", out)
+	}
+}

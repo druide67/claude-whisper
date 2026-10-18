@@ -548,6 +548,16 @@ func scanForWake(p store.Paths, peer, sid string, announced map[string]bool, cac
 				return wakeScan{m: m, file: f, verdict: wakeMine}
 			}
 		default:
+			if alive, known := cache.aliveSet(ms, sid, now, grace); known {
+				author := ""
+				if m.From == peer {
+					author = m.FromSessionID
+				}
+				if peerHolder(ms, alive, author) == sid {
+					return wakeScan{m: m, file: f, verdict: wakeMine}
+				}
+				continue // another session holds this peer's mailbox
+			}
 			if measure() <= 1 {
 				return wakeScan{m: m, file: f, verdict: wakeMine}
 			}
@@ -570,6 +580,20 @@ type crowdCache struct {
 	at    time.Time
 	n     int
 	basis string
+
+	aliveAt time.Time
+	alive   map[string]bool
+	known   bool
+}
+
+// aliveSet memoises consumableSet like get memoises the count: which sessions
+// run, when the registry proves it covers this surface.
+func (c *crowdCache) aliveSet(ms *multi.State, self string, now, grace int64) (map[string]bool, bool) {
+	if c.aliveAt.IsZero() || time.Since(c.aliveAt) >= crowdCacheTTL {
+		c.alive, c.known = consumableSet(ms, now, grace, self)
+		c.aliveAt = time.Now()
+	}
+	return c.alive, c.known
 }
 
 const crowdCacheTTL = 10 * time.Second
