@@ -50,15 +50,17 @@ func List(args []string) int {
 		if showSessions {
 			ms := multi.Load(p.MultiState(id))
 			titled, anonymous, anonClosed := listedSessions(ms, now, grace)
-			holder := ""
-			if alive, known := provenRunning(ms, now, grace); known && len(alive) > 1 {
-				holder = holderLabel(ms, peerHolder(ms, alive, ""))
+			holderSID := ""
+			alive, known := provenRunning(ms, now, grace)
+			if known && len(alive) > 1 {
+				holderSID = peerHolder(ms, alive, "")
 			}
+			const holderMark = " — holder: takes the unaddressed mail"
 			for _, s := range titled {
 				if s.running {
 					mark := ""
-					if fmt.Sprintf("%q", s.title) == holder {
-						mark = " — holder: takes the unaddressed mail"
+					if e := ms.Sessions[holderSID]; e != nil && e.Title == s.title {
+						mark = holderMark
 					}
 					fmt.Printf("    └ session %q%s\n", s.title, mark)
 					continue
@@ -67,12 +69,26 @@ func List(args []string) int {
 			}
 			// An untitled session is addressable by the start of its id — the
 			// same '#…' label the hook renders for it.
-			for _, id := range liveAnonymousIDs(ms, now, grace, "") {
-				mark := ""
-				if id == holder {
-					mark = " — holder: takes the unaddressed mail"
+			var untitled []string
+			for sid, e := range ms.Sessions {
+				if e.Title == "" && now-e.LastSeen <= grace && (!known || alive[sid]) {
+					untitled = append(untitled, sid)
 				}
-				fmt.Printf("    └ untitled session — reachable with: -s %s%s\n", id, mark)
+			}
+			sort.Strings(untitled)
+			for _, sid := range untitled {
+				mark := ""
+				if sid == holderSID {
+					mark = holderMark
+				}
+				by := "-s '#" + truncRunes(sid, 8) + "'"
+				if a := ms.Sessions[sid].Auto; a != "" { // assigned at its next prompt otherwise
+					by = "-s " + a + " or " + by
+				}
+				fmt.Printf("    └ untitled session — reachable with: %s%s\n", by, mark)
+			}
+			for _, line := range rememberedNames(ms, now, grace) {
+				fmt.Println(line)
 			}
 			if anonClosed > 0 {
 				fmt.Printf("    └ %d untitled session(s) with a CLOSED window — -s will not reach them\n", anonClosed)
@@ -158,4 +174,21 @@ func collapseHome(path string) string {
 		return "~" + strings.TrimPrefix(path, home)
 	}
 	return filepath.Clean(path)
+}
+
+// rememberedNames lists the titles whose last carrier has left the session
+// registry but not the name memory: -s still queues for them.
+func rememberedNames(ms *multi.State, now, grace int64) []string {
+	var out []string
+	for name, n := range ms.Names {
+		if n == nil || strings.HasPrefix(name, "~") {
+			continue
+		}
+		if e := ms.Sessions[n.SID]; e != nil && now-e.LastSeen <= grace {
+			continue // still in the registry: listed above
+		}
+		out = append(out, fmt.Sprintf("    └ session %q — window closed %dd ago, name remembered: -s still queues for it", name, (now-n.At)/86400))
+	}
+	sort.Strings(out)
+	return out
 }

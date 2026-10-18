@@ -27,6 +27,9 @@ type Session struct {
 	// FirstSeen is the first heartbeat of this sid: the oldest running session
 	// holds the peer's mailbox unless one is designated.
 	FirstSeen int64 `json:"first_seen,omitempty"`
+	// Auto is the name whisper generated for this session ("~cedre"): its
+	// address while it has no title, and an alias once it has one.
+	Auto string `json:"auto,omitempty"`
 }
 
 // State is the per-peer session registry + broadcast journal.
@@ -40,6 +43,9 @@ type State struct {
 	HolderSID   string `json:"holder_sid,omitempty"`
 	// Threads: thread -> the session of this peer that last sent or read in it.
 	Threads map[string]*ThreadOwner `json:"threads,omitempty"`
+	// Names: every name a session carried (titles and generated names) -> the
+	// last session that carried it. Outlives the 36 h session GC (PruneNames).
+	Names map[string]*NameSeen `json:"names,omitempty"`
 }
 
 // ThreadOwner is the session that currently carries a thread for its peer.
@@ -111,6 +117,11 @@ func (s *State) Heartbeat(sid, title string, now int64) {
 		e.Title = title
 	}
 	e.LastSeen = now
+	if e.Auto == "" {
+		e.Auto = s.autoName(sid)
+	}
+	s.remember(e.Title, sid, now)
+	s.remember(e.Auto, sid, now)
 }
 
 // Live reports whether sid heartbeated within grace.
@@ -122,7 +133,7 @@ func (s *State) Live(sid string, now, grace int64) bool {
 // AnyLiveTitled reports whether a live session currently carries title.
 func (s *State) AnyLiveTitled(title string, now, grace int64) bool {
 	for _, e := range s.Sessions {
-		if now-e.LastSeen <= grace && e.Title == title {
+		if now-e.LastSeen <= grace && e.Carries(title) {
 			return true
 		}
 	}

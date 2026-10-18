@@ -544,7 +544,7 @@ func scanForWake(p store.Paths, peer, sid string, announced map[string]bool, cac
 				if strings.HasPrefix(sid, pre) {
 					return wakeScan{m: m, file: f, verdict: wakeMine}
 				}
-			} else if myTitle != "" && t == myTitle {
+			} else if e := ms.Sessions[sid]; (myTitle != "" && t == myTitle) || (e != nil && e.Auto == t) {
 				return wakeScan{m: m, file: f, verdict: wakeMine}
 			}
 		default:

@@ -43,8 +43,8 @@ func peerHolder(ms *multi.State, alive map[string]bool, exclude string) string {
 // holderLabel names a session the way a banner shows it: its title, else '#' +
 // the start of its id.
 func holderLabel(ms *multi.State, sid string) string {
-	if e := ms.Sessions[sid]; e != nil && e.Title != "" {
-		return fmt.Sprintf("%q", e.Title)
+	if e := ms.Sessions[sid]; e != nil && e.NameOf() != "" {
+		return fmt.Sprintf("%q", e.NameOf())
 	}
 	return "'#" + truncRunes(sid, 8) + "'"
 }

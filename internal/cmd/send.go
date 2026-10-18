@@ -304,7 +304,7 @@ func senderIdentity(p store.Paths, from string) (sid, title string) {
 		// title, including when there is none (untitled is a fact, not a gap):
 		// looking further could label the message with a title left behind in
 		// another project's registry.
-		t := peerid.NormalizeTitle(e.Title)
+		t := peerid.NormalizeTitle(e.NameOf()) // untitled: its generated name
 		if t == "" || peerid.ValidateTitle(t) != nil {
 			// A registry title that fails the address grammar (control chars,
 			// oversized) must not be copied into a message another agent will
@@ -420,7 +420,7 @@ func gateSessionTarget(p store.Paths, to, target, selfSID, selfTitle string, for
 		if running {
 			others++
 		}
-		if (prefix != "" && strings.HasPrefix(sid, prefix)) || (prefix == "" && e.Title == target) {
+		if (prefix != "" && strings.HasPrefix(sid, prefix)) || (prefix == "" && e.Carries(target)) {
 			byOther = byOther || running
 			byClosed = byClosed || !running
 		}
@@ -429,6 +429,12 @@ func gateSessionTarget(p store.Paths, to, target, selfSID, selfTitle string, for
 		return true
 	}
 	own := (selfTitle != "" && target == selfTitle) || (prefix != "" && selfSID != "" && strings.HasPrefix(selfSID, prefix))
+	// A name the registry remembers (closed longer than 36 h, or renamed since)
+	// is a real address: its last carrier, or the sender itself.
+	if n := ms.Names[target]; prefix == "" && n != nil && n.SID != "" {
+		own = own || n.SID == selfSID
+		byClosed = byClosed || n.SID != selfSID
+	}
 	fate := expiryFate(to)
 	switch {
 	case byClosed:

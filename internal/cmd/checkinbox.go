@@ -168,6 +168,7 @@ func CheckInbox(args []string) int {
 		rc.title = resolveTitle(ev)
 		if rc.consume {
 			rc.ms.Heartbeat(rc.sid, rc.title, rc.now)
+			rc.ms.PruneNames(rc.now - int64(envInt("WHISPER_NAME_RETENTION_DAYS", 30))*86400)
 			// Dead sessions of MY peer, and my own sid: their claims are mine to
 			// return, wherever each message turns out to be addressed.
 			for _, dead := range rc.ms.GC(rc.now, rc.grace) {
@@ -703,7 +704,13 @@ func timeoutFate(rc *runCtx, m *msg.Message) string {
 
 // routeByTitle routes a message addressed to one session title.
 func routeByTitle(rc *runCtx, f string, m *msg.Message, target string) action {
-	if rc.consume && rc.sid != "" && rc.title != "" && rc.title == target {
+	if rc.consume && rc.sid != "" && (rc.title == target || rc.selfCarries(target)) {
+		warn.Clear(rc.p, "unrouted-pending", msgKey(f))
+		return actClaim
+	}
+	// A name I carried before (any rename ago, within the name memory) that no
+	// running session carries now is still mine.
+	if n := rc.ms.Names[target]; rc.consume && rc.sid != "" && n != nil && n.SID == rc.sid && !rc.anyTitledCanConsume(target) {
 		warn.Clear(rc.p, "unrouted-pending", msgKey(f))
 		return actClaim
 	}
@@ -870,11 +877,18 @@ func (rc *runCtx) anyTitledCanConsume(title string) bool {
 		return rc.ms.AnyLiveTitled(title, rc.now, rc.grace)
 	}
 	for sid := range alive {
-		if e := rc.ms.Sessions[sid]; e != nil && e.Title == title {
+		if e := rc.ms.Sessions[sid]; e != nil && e.Carries(title) {
 			return true
 		}
 	}
 	return false
+}
+
+// selfCarries reports whether this session answers to name through its
+// generated name (its title is compared directly by the caller).
+func (rc *runCtx) selfCarries(name string) bool {
+	e := rc.ms.Sessions[rc.sid]
+	return e != nil && e.Auto != "" && e.Auto == name
 }
 
 // anyPrefixedCanConsume is anyTitledCanConsume for an id prefix.

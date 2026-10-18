@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"github.com/druide67/claude-whisper/internal/multi"
 	"os"
 	"path/filepath"
 	"strings"
@@ -750,7 +751,7 @@ func TestHolderCommandDesignatesAndExplains(t *testing.T) {
 	if out, _ := capture(t, "", func() int { return Holder(nil) }); !strings.Contains(out, `"Main" takes it`) {
 		t.Errorf("by default the oldest running session takes it: %q", out)
 	}
-	if out, code := capture(t, "", func() int { return Holder([]string{"#sessSIDE"}) }); code != 0 || !strings.Contains(out, "'#sessSIDE' takes it") {
+	if out, code := capture(t, "", func() int { return Holder([]string{"#sessSIDE"}) }); code != 0 || !strings.Contains(out, "'#sessSIDE'") || !strings.Contains(out, `"~`) {
 		t.Errorf("an unambiguous prefix designates an untitled session: code=%d %q", code, out)
 	}
 	if _, code := capture(t, "", func() int { return Holder([]string{"#sessXXXX"}) }); code == 0 {
@@ -803,5 +804,35 @@ func TestThreadMailFindsTheSessionCarryingTheThread(t *testing.T) {
 	_ = os.Chtimes(f, old, old)
 	if out := main(); !strings.Contains(out, "late") || !strings.Contains(out, `thread "salles"`) {
 		t.Fatalf("past the timeout the holder takes it, told whose thread it was: %q", out)
+	}
+}
+
+// TestAGeneratedNameIsAnAddress: an untitled session gets a "~name"; a message
+// to it reaches that session, and the send gate remembers a name whose window
+// closed longer ago than the session registry keeps.
+func TestAGeneratedNameIsAnAddress(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	fakeRegistry(t, "sessANON01", "sessMAIN01")
+	heartbeatAt(t, p, "bob", "sessMAIN01", "Main", 100)
+	capture(t, ev("sessANON01", ""), func() int { return CheckInbox(nil) })
+	name := multi.Load(p.MultiState("bob")).Sessions["sessANON01"].Auto
+	if !strings.HasPrefix(name, "~") {
+		t.Fatalf("an untitled session gets a generated name, got %q", name)
+	}
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-nm01", From: "alice", To: "bob", Content: "by-name", Session: name})
+	if out, _ := capture(t, ev("sessANON01", ""), func() int { return CheckInbox(nil) }); !strings.Contains(out, "by-name") {
+		t.Fatalf("the generated name reaches its session: %q", out)
+	}
+
+	ms := multi.Load(p.MultiState("bob"))
+	ms.Sessions["sessANON01"].LastSeen -= 200000 // gone past the 36 h registry
+	ms.GC(time.Now().Unix(), 129600)
+	_ = multi.Save(p.MultiState("bob"), ms)
+	errOut, code := sendCap(t, "-f", "alice", "-s", name, "bob", "later")
+	if code != 0 || !strings.Contains(errOut, "window is closed") {
+		t.Errorf("a remembered name is a closed window, not a typo: code=%d %q", code, errOut)
 	}
 }

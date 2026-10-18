@@ -405,15 +405,23 @@ func TestReidentificationAfterRename(t *testing.T) {
 		t.Error("re-identified message must be archived")
 	}
 
-	// a message targeting "Old" AFTER the rename must NOT be re-identified
+	// A message to "Old" sent AFTER the rename still finds its last carrier
+	// while no running session carries "Old" (senders copy names from old banners)…
 	capture(t, "", func() int { return Send([]string{"-f", "alice", "-s", "Old", "bob", "post-rename"}) })
-	entries, _ = os.ReadDir(p.Inbox("bob"))
-	f = filepath.Join(p.Inbox("bob"), entries[0].Name())
-	future := time.Now().Add(time.Hour)
-	_ = os.Chtimes(f, future, future)
 	out, _ = capture(t, ev("sessRENAM1", "New"), func() int { return CheckInbox(nil) })
-	if strings.Contains(out, "post-rename") {
-		t.Fatal("post-rename message must NOT be stolen via re-identification")
+	if !strings.Contains(out, "post-rename") {
+		t.Fatal("a name's last carrier gets its mail while nobody else carries it")
+	}
+	// …but once another running session carries "Old", the name is theirs.
+	fakeRegistry(t, "sessRENAM1", "sessNEWOLD")
+	capture(t, ev("sessNEWOLD", "Old"), func() int { return CheckInbox(nil) })
+	capture(t, "", func() int { return Send([]string{"-f", "alice", "-s", "Old", "bob", "for-the-new-old"}) })
+	out, _ = capture(t, ev("sessRENAM1", "New"), func() int { return CheckInbox(nil) })
+	if strings.Contains(out, "for-the-new-old") {
+		t.Fatal("a name carried by another running session is no longer the old carrier's")
+	}
+	if out, _ = capture(t, ev("sessNEWOLD", "Old"), func() int { return CheckInbox(nil) }); !strings.Contains(out, "for-the-new-old") {
+		t.Fatalf("the current carrier of the name reads it: %q", out)
 	}
 }
 
@@ -1519,14 +1527,14 @@ func TestSendFillsSenderIdentity(t *testing.T) {
 	}
 	drainInbox(t, p, "alice")
 
-	// An untitled session is still identifiable by its id — the title is absent,
-	// never guessed (titles are optional; an id always exists).
+	// An untitled session signs with the name whisper generated for it, so the
+	// reader can answer it by name; the id is always there too.
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessBOB02")
 	capture(t, ev("sessBOB02", ""), func() int { return CheckInbox(nil) })
 	sendCap(t, "-f", "bob", "alice", "from an untitled session")
 	m = onlyMsg(t, p, "alice")
-	if m.FromSessionID != "sessBOB02" || m.FromSession != "" {
-		t.Errorf("untitled session: id expected, title must stay empty, got %q/%q", m.FromSessionID, m.FromSession)
+	if m.FromSessionID != "sessBOB02" || !strings.HasPrefix(m.FromSession, "~") {
+		t.Errorf("untitled session: id and generated name expected, got %q/%q", m.FromSessionID, m.FromSession)
 	}
 	drainInbox(t, p, "alice")
 
