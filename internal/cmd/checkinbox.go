@@ -188,6 +188,13 @@ func CheckInbox(args []string) int {
 		_ = p.UpdatePeers(func(pf *store.PeersFile) { pf.TouchLastSeen(peer, time.Now()) })
 	}
 
+	// A wake lock-out must be seen where its session reads: at every prompt, and
+	// in the sentinels, until a human clears it. Silent, it lasted 41 days.
+	if rc.consume && rc.sid != "" && fileExists(wakeTripPath(p, rc.sid)) {
+		_ = warn.Write(p, "wake-tripped", rc.sid, map[string]any{"session": rc.sid, "peer": peer})
+		fmt.Printf("⚠ whisper: autonomous wake is LOCKED for this session (wake budget exceeded) — mail only reaches it when someone prompts. Tell the user; a human clears it with: whisper wake reset %s\n", rc.sid)
+	}
+
 	files := collectMessages(p, peer)
 	if len(files) == 0 {
 		if rc.consume && rc.sid != "" {

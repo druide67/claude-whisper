@@ -836,3 +836,25 @@ func TestAGeneratedNameIsAnAddress(t *testing.T) {
 		t.Errorf("a remembered name is a closed window, not a typo: code=%d %q", code, errOut)
 	}
 }
+
+// TestAWakeLockOutIsAnnouncedAtEveryPrompt: a tripped session is told so each
+// time it prompts, mail or not, and the sentinel is kept alive.
+func TestAWakeLockOutIsAnnouncedAtEveryPrompt(t *testing.T) {
+	p := sandbox(t)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	if out, _ := capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) }); strings.Contains(out, "LOCKED") {
+		t.Fatalf("no lock-out, no notice: %q", out)
+	}
+	_ = os.MkdirAll(filepath.Dir(wakeTripPath(p, "sessBOB01")), 0o700)
+	_ = os.WriteFile(wakeTripPath(p, "sessBOB01"), []byte("{}"), 0o600)
+	for i := 0; i < 2; i++ {
+		out, _ := capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) })
+		if !strings.Contains(out, "LOCKED") || !strings.Contains(out, "whisper wake reset sessBOB01") {
+			t.Fatalf("the lock-out and its remedy must be shown at every prompt: %q", out)
+		}
+	}
+	if !fileExists(filepath.Join(p.Warnings(), "wake-tripped-sessBOB01.warn")) {
+		t.Error("the sentinel must exist while the lock-out lasts")
+	}
+}
