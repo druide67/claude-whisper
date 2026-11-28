@@ -182,14 +182,14 @@ func wakeStatus(p store.Paths) int {
 		fmt.Println("  → whisper doctor --fix removes the stale records")
 	}
 
-	// Sessions locked out by the hard trip. This is the one wake state that does
-	// NOT resolve itself with time, so `wake status` has to name it: an operator
+	// Sessions locked out by the hard trip. It lasts a full day by default, so
+	// `wake status` has to name it: an operator
 	// looking at a conversation that stopped waking would otherwise see a
 	// perfectly ARMED mechanism and no reason.
 	if tripped := wakeTripped(p); len(tripped) > 0 {
 		fmt.Println("\nSessions LOCKED OUT (hard wake trip):")
 		for _, sid := range tripped {
-			fmt.Printf("  ⛔ session %s — no autonomous wake until cleared\n", shortSID(sid))
+			fmt.Printf("  ⛔ session %s — no autonomous wake until the hold runs out or a reset\n", shortSID(sid))
 		}
 		fmt.Println("  → whisper wake reset <session-id>   (or --all)")
 	}
@@ -208,12 +208,9 @@ func wakeStatus(p store.Paths) int {
 
 // wakeReset clears the hard trip that locks a session out of autonomous wake.
 //
-// The trip is deliberately the one wake state a human has to acknowledge: a
-// sliding window that reopens by itself is a throttle, and a runaway loop that
-// throttles itself to a message every 30 s still runs all night. So the file
-// stays until someone says otherwise — here, or with `rm`, which the command
-// prints because an operator staring at a runaway must not have to trust the
-// binary that produced it.
+// The file stays for WHISPER_WAKE_TRIP_HOLD unless someone clears it sooner:
+// here, or with `rm`, printed so that an operator facing a runaway need not
+// trust the binary that produced it.
 func wakeReset(p store.Paths, args []string) int {
 	tripped := wakeTripped(p)
 	if len(tripped) == 0 {
@@ -306,7 +303,7 @@ func wakeTripPath(p store.Paths, sid string) string {
 }
 
 // wakeTripped lists the sessions currently locked out, sorted for stable output.
-// Listing lifts the trips whose hold has run out.
+// Read-only: a trip past its hold is left out, not removed.
 func wakeTripped(p store.Paths) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -322,7 +319,7 @@ func wakeTripped(p store.Paths) []string {
 			}
 			if sid := strings.TrimSuffix(name, ".tripped"); !seen[sid] {
 				seen[sid] = true
-				if wakeTrippedFor(p, sid) {
+				if wakeTrippedFor(p, sid, false) {
 					out = append(out, sid)
 				}
 			}
@@ -332,25 +329,40 @@ func wakeTripped(p store.Paths) []string {
 	return out
 }
 
+// wakeTripHold is how long a hard trip lasts; 0 = until a human clears it.
+// Never under 24 h: the daily count that tripped is still full before that,
+// and a shorter hold would lift the trip only to write it again.
+func wakeTripHold() time.Duration {
+	const day, year = 86400, 365 * 86400
+	n := envInt("WHISPER_WAKE_TRIP_HOLD", day)
+	if n == 0 {
+		return 0
+	}
+	return time.Duration(min(max(n, day), year)) * time.Second
+}
+
 // wakeTrippedFor reports whether sid is locked out, wherever the trip file sits
-// (a lock-out written by an older binary keeps locking). A trip older than
-// WHISPER_WAKE_TRIP_HOLD is lifted here: removed, sentinel cleared.
-func wakeTrippedFor(p store.Paths, sid string) bool {
-	hold := time.Duration(envInt("WHISPER_WAKE_TRIP_HOLD", 86400)) * time.Second
-	locked, lifted := false, false
+// (a lock-out written by an older binary keeps locking). A trip past its hold
+// no longer locks; with lift, it is also removed and its sentinel cleared.
+func wakeTrippedFor(p store.Paths, sid string, lift bool) bool {
+	hold := wakeTripHold()
+	locked, expired := false, false
 	for _, dir := range wakeDirs(p) {
 		path := filepath.Join(dir, sid+".tripped")
 		st, err := os.Stat(path)
 		if err != nil {
 			continue
 		}
-		if hold > 0 && time.Since(st.ModTime()) >= hold && os.Remove(path) == nil {
-			lifted = true
+		if hold == 0 || time.Since(st.ModTime()) < hold {
+			locked = true
 			continue
 		}
-		locked = true
+		expired = true
+		if lift {
+			_ = os.Remove(path)
+		}
 	}
-	if lifted && !locked {
+	if lift && expired && !locked {
 		warn.Clear(p, "wake-tripped", sid)
 	}
 	return locked

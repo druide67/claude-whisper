@@ -189,10 +189,16 @@ func CheckInbox(args []string) int {
 	}
 
 	// A wake lock-out must be seen where its session reads: at every prompt, and
-	// in the sentinels, until it is lifted. Silent, it lasted 41 days.
-	if rc.consume && rc.sid != "" && wakeTrippedFor(p, rc.sid) {
-		_ = warn.Write(p, "wake-tripped", rc.sid, map[string]any{"session": rc.sid, "peer": peer})
-		fmt.Printf("⚠ whisper: autonomous wake is LOCKED for this session (wake budget exceeded) — mail only reaches it when someone prompts. It lifts by itself after WHISPER_WAKE_TRIP_HOLD (24 h); a human clears it sooner with: whisper wake reset %s\n", rc.sid)
+	// in the sentinels, until it is lifted. Silent, it can last for weeks.
+	if rc.consume && rc.sid != "" && wakeTrippedFor(p, rc.sid, true) {
+		if !fileExists(filepath.Join(p.Warnings(), "wake-tripped-"+rc.sid+".warn")) {
+			_ = warn.Write(p, "wake-tripped", rc.sid, map[string]any{"session": rc.sid, "peer": peer})
+		}
+		lifts := "It stays locked until"
+		if h := wakeTripHold(); h > 0 {
+			lifts = fmt.Sprintf("It lifts by itself %d h after the lock-out; sooner with", int(h.Hours()))
+		}
+		fmt.Printf("⚠ whisper: autonomous wake is LOCKED for this session (wake budget exceeded) — mail only reaches it when someone prompts. %s: whisper wake reset %s\n", lifts, rc.sid)
 	}
 
 	files := collectMessages(p, peer)

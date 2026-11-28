@@ -43,9 +43,8 @@ import (
 //     runs on a much shorter leash while it cannot identify that process;
 //   - it dies at WHISPER_WAKE_TTL whatever happens;
 //   - it spends a BUDGET of wake-ups per session per hour, and a session that
-//     burns through the daily allowance is locked out until a human clears the
-//     trip file (see wakeBudget) — a sliding window that reopens by itself is
-//     a throttle, not a brake;
+//     burns through the daily allowance is locked out for a day, or until a
+//     human clears the trip file (see wakeBudget);
 //   - it announces a given message at most WHISPER_WAKE_RETRY times per
 //     session, and only once if a delivery actually followed (the wake journal
 //     is the memory), so a message the delivery path refuses to consume cannot
@@ -404,13 +403,13 @@ func surfaceKey(name string) string {
 //   - WHISPER_WAKE_BUDGET (12) wake-ups per session per hour. A sliding window:
 //     it throttles a burst and reopens by itself.
 //   - WHISPER_WAKE_TRIP (48) wake-ups per session per 24 h writes a trip file:
-//     no wake for WHISPER_WAKE_TRIP_HOLD (24 h, 0 = until `whisper wake reset`).
+//     no wake for WHISPER_WAKE_TRIP_HOLD (24 h at least, 0 = until a reset).
 //     A runaway stays stopped overnight; a busy day costs one day, not weeks.
 //
 // Counting is done on the wake journal, which is already read for the
 // announcement memory — no new state, nothing to lock.
 func wakeBudget(p store.Paths, peer, sid string, hist *wakeHistory) (code int, stop bool) {
-	if wakeTrippedFor(p, sid) {
+	if wakeTrippedFor(p, sid, true) {
 		return 0, true // locked out until the hold runs out or a human clears it
 	}
 	now := time.Now()

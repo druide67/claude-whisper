@@ -889,4 +889,16 @@ func TestAWakeLockOutLiftsItselfAfterItsHold(t *testing.T) {
 	if len(wakeTripped(p)) != 0 {
 		t.Error("a lifted session is no longer listed as locked out")
 	}
+
+	// A lister never deletes, and a hold under a day is raised to a day.
+	plant()
+	if len(wakeTripped(p)) != 0 || !fileExists(trip) {
+		t.Error("listing leaves an expired trip out without removing it")
+	}
+	recent := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(trip, recent, recent)
+	t.Setenv("WHISPER_WAKE_TRIP_HOLD", "3600")
+	if out, _ := capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) }); !strings.Contains(out, "LOCKED") {
+		t.Errorf("a hold under 24 h must not lift a 2 h old trip: %q", out)
+	}
 }

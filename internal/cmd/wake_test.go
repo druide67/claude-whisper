@@ -350,7 +350,7 @@ func TestWakeStopsAtTheHourlyBudget(t *testing.T) {
 
 // The hourly budget is a throttle: it reopens as the window slides, and a
 // runaway that throttles itself to a message every 30 s still runs all night.
-// The daily trip is the brake — it does NOT reopen.
+// The daily trip is the brake: it holds for a day, whatever the limits become.
 func TestWakeHardTripLocksTheSessionUntilAHumanClearsIt(t *testing.T) {
 	p := sandbox(t)
 	t.Setenv("CLAUDE_CODE_SESSION_ID", testSID)
@@ -374,11 +374,11 @@ func TestWakeHardTripLocksTheSessionUntilAHumanClearsIt(t *testing.T) {
 		t.Error("a locked-out session must be visible to doctor and the menu-bar app")
 	}
 
-	// Raising the limit must NOT be enough: the whole point is that a human
-	// acknowledges the runaway before it can start again.
+	// Raising the limit must NOT be enough: the trip holds for its full day
+	// unless a human acknowledges the runaway.
 	t.Setenv("WHISPER_WAKE_TRIP", "500")
 	if _, code := armWatcher(t, "bob"); code == 2 {
-		t.Error("the trip must survive a wider limit — only a human clears it")
+		t.Error("the trip must survive a wider limit")
 	}
 
 	status, _ := capture(t, "", func() int { return Wake([]string{"status"}) })
@@ -1008,7 +1008,7 @@ func TestWakeStillSeesTheWatchersLeftUnderState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !wakeTrippedFor(p, testSID) {
+	if !wakeTrippedFor(p, testSID, false) {
 		t.Error("a lock-out written by the older binary must keep locking that session out")
 	}
 	status, _ := capture(t, "", func() int { return Wake([]string{"status"}) })
@@ -1020,7 +1020,7 @@ func TestWakeStillSeesTheWatchersLeftUnderState(t *testing.T) {
 	}
 
 	capture(t, "", func() int { return Wake([]string{"reset", testSID}) })
-	if wakeTrippedFor(p, testSID) {
+	if wakeTrippedFor(p, testSID, false) {
 		t.Error("wake reset must be able to clear a trip wherever it was written")
 	}
 	capture(t, "", func() int { return Wake([]string{"off"}) })

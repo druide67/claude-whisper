@@ -454,11 +454,10 @@ func (d *doctorRun) checkWake(pf *store.PeersFile, peersExist bool) {
 	// mail, forever, about a state the operator chose.
 	hookUsable := h.state == hookPresent || h.state == hookSkipped
 
-	// Sessions locked out by the hard wake budget. The trip does not expire on
-	// purpose, so it has to be reported until a human clears it.
+	// Sessions locked out by the hard wake budget, reported while the trip holds.
 	for _, sid := range wakeTripped(p) {
 		d.emitWarn("session %s is LOCKED OUT of autonomous wake (hard wake budget spent)", shortSID(sid))
-		d.info("clear it when you know why: whisper wake reset %s", sid)
+		d.info("it lifts after WHISPER_WAKE_TRIP_HOLD; sooner, when you know why: whisper wake reset %s", sid)
 	}
 
 	// Armed watchers, and the records of watchers that are gone. A record left
