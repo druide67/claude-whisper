@@ -167,14 +167,14 @@ What it deliberately refuses to do:
 - **It never guesses which conversation you meant.** If a message is addressed to the *project* rather than to one conversation, and several conversations of that project are running, no wake-up happens at all — the message waits for a human. Automating that coin toss is how a message reaches the wrong conversation, which has already caused contradictory orders on a production system. Address one conversation (`-s "title"`) and the wake-up is immediate.
 - **It never speaks with your authority.** The wake-up banner carries no message content and states explicitly that nobody typed a prompt and that a peer — not you — is talking.
 - **It never runs where nobody can be woken.** A single-shot run (`claude -p`, an SDK session, an MCP server) has no next turn: the watcher exits immediately instead of blocking the run or announcing a message to nobody.
-- **It never runs unbounded.** Each conversation gets a budget of wake-ups per hour, and a session that burns through the daily allowance is locked out until you clear it by hand (`whisper wake reset`). A limit that reopens by itself is a throttle, not a brake.
+- **It never runs unbounded.** Each conversation gets a budget of wake-ups per hour, and a session that burns through the daily allowance is locked out for 24 hours (`WHISPER_WAKE_TRIP_HOLD`, in seconds; `0` keeps it locked until you run `whisper wake reset`). The session is told at every prompt while the lock-out lasts.
 
 ```bash
 whisper init my-app --wake   # opt in (user scope: every project on this machine)
 whisper wake status          # armed? which sessions are watching, who is locked out
 whisper wake off             # kill switch: stops every watcher now
 whisper wake on
-whisper wake reset --all     # clear the sessions the hard budget locked out
+whisper wake reset --all     # clear the lock-outs now instead of waiting for the hold
 ```
 
 The kill switch is a plain file, so it works even if the binary is the thing misbehaving: `touch ~/.claude-whisper/state/wake-off`. And because a wake mechanism that silently stops working looks exactly like a quiet bus, `whisper doctor` correlates the wake-ups requested with the deliveries that followed and raises a sentinel when the ratio hits zero.

@@ -858,3 +858,35 @@ func TestAWakeLockOutIsAnnouncedAtEveryPrompt(t *testing.T) {
 		t.Error("the sentinel must exist while the lock-out lasts")
 	}
 }
+
+// TestAWakeLockOutLiftsItselfAfterItsHold: an old trip is removed with its
+// sentinel at the next prompt; WHISPER_WAKE_TRIP_HOLD=0 keeps it until a reset.
+func TestAWakeLockOutLiftsItselfAfterItsHold(t *testing.T) {
+	p := sandbox(t)
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	trip := wakeTripPath(p, "sessBOB01")
+	old := time.Now().Add(-25 * time.Hour)
+	plant := func() {
+		_ = os.MkdirAll(filepath.Dir(trip), 0o700)
+		_ = os.WriteFile(trip, []byte("{}"), 0o600)
+		_ = os.Chtimes(trip, old, old)
+	}
+
+	plant()
+	t.Setenv("WHISPER_WAKE_TRIP_HOLD", "0")
+	if out, _ := capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) }); !strings.Contains(out, "LOCKED") {
+		t.Fatalf("hold 0 means a human clears it: %q", out)
+	}
+
+	t.Setenv("WHISPER_WAKE_TRIP_HOLD", "")
+	if out, _ := capture(t, ev("sessBOB01", ""), func() int { return CheckInbox(nil) }); strings.Contains(out, "LOCKED") {
+		t.Fatalf("a trip older than its hold must be lifted: %q", out)
+	}
+	if fileExists(trip) || fileExists(filepath.Join(p.Warnings(), "wake-tripped-sessBOB01.warn")) {
+		t.Error("the lift removes the trip file and its sentinel")
+	}
+	if len(wakeTripped(p)) != 0 {
+		t.Error("a lifted session is no longer listed as locked out")
+	}
+}

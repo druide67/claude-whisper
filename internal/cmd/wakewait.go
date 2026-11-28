@@ -403,24 +403,22 @@ func surfaceKey(name string) string {
 // Hence two levels, on purpose asymmetric:
 //   - WHISPER_WAKE_BUDGET (12) wake-ups per session per hour. A sliding window:
 //     it throttles a burst and reopens by itself.
-//   - WHISPER_WAKE_TRIP (48) wake-ups per session per 24 h writes a trip file
-//     and the session never wakes again until a human removes it
-//     (`whisper wake reset`). This one does NOT reopen: a runaway that ran all
-//     night must still be stopped in the morning, and a wake-up that arrives in
-//     5 s makes the mistake arrive in 5 s too.
+//   - WHISPER_WAKE_TRIP (48) wake-ups per session per 24 h writes a trip file:
+//     no wake for WHISPER_WAKE_TRIP_HOLD (24 h, 0 = until `whisper wake reset`).
+//     A runaway stays stopped overnight; a busy day costs one day, not weeks.
 //
 // Counting is done on the wake journal, which is already read for the
 // announcement memory — no new state, nothing to lock.
 func wakeBudget(p store.Paths, peer, sid string, hist *wakeHistory) (code int, stop bool) {
 	if wakeTrippedFor(p, sid) {
-		return 0, true // locked out until a human clears it; the sentinel is already on disk
+		return 0, true // locked out until the hold runs out or a human clears it
 	}
 	now := time.Now()
 	perDay := hist.countSince(now.Add(-24 * time.Hour))
 	if trip := envInt("WHISPER_WAKE_TRIP", 48); perDay >= trip {
 		body := map[string]any{
 			"session": sid, "peer": peer, "wakes_24h": perDay, "limit": trip,
-			"reason": "this session requested more autonomous wake-ups in 24 h than the hard limit — autonomous wake is LOCKED for it until a human clears the trip file",
+			"reason": "this session requested more autonomous wake-ups in 24 h than the hard limit — autonomous wake is LOCKED for it until the hold runs out (WHISPER_WAKE_TRIP_HOLD) or a human clears the trip file",
 			"clear":  "whisper wake reset " + sid,
 		}
 		_ = store.AtomicWriteJSON(wakeTripPath(p, sid), body)

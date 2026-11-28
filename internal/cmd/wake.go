@@ -306,6 +306,7 @@ func wakeTripPath(p store.Paths, sid string) string {
 }
 
 // wakeTripped lists the sessions currently locked out, sorted for stable output.
+// Listing lifts the trips whose hold has run out.
 func wakeTripped(p store.Paths) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -321,7 +322,9 @@ func wakeTripped(p store.Paths) []string {
 			}
 			if sid := strings.TrimSuffix(name, ".tripped"); !seen[sid] {
 				seen[sid] = true
-				out = append(out, sid)
+				if wakeTrippedFor(p, sid) {
+					out = append(out, sid)
+				}
 			}
 		}
 	}
@@ -329,17 +332,28 @@ func wakeTripped(p store.Paths) []string {
 	return out
 }
 
-// wakeTrippedFor reports whether sid is locked out, wherever the trip file sits.
-// A lock-out written by an older binary must keep locking that session out: it
-// says a conversation ran away, and a path change is not a reason to let it run
-// again.
+// wakeTrippedFor reports whether sid is locked out, wherever the trip file sits
+// (a lock-out written by an older binary keeps locking). A trip older than
+// WHISPER_WAKE_TRIP_HOLD is lifted here: removed, sentinel cleared.
 func wakeTrippedFor(p store.Paths, sid string) bool {
+	hold := time.Duration(envInt("WHISPER_WAKE_TRIP_HOLD", 86400)) * time.Second
+	locked, lifted := false, false
 	for _, dir := range wakeDirs(p) {
-		if fileExists(filepath.Join(dir, sid+".tripped")) {
-			return true
+		path := filepath.Join(dir, sid+".tripped")
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
 		}
+		if hold > 0 && time.Since(st.ModTime()) >= hold && os.Remove(path) == nil {
+			lifted = true
+			continue
+		}
+		locked = true
 	}
-	return false
+	if lifted && !locked {
+		warn.Clear(p, "wake-tripped", sid)
+	}
+	return locked
 }
 
 func wakeLogPath(p store.Paths) string { return filepath.Join(p.State(), "wake.log") }
