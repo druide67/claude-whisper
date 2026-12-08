@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/druide67/claude-whisper/internal/multi"
 	"github.com/druide67/claude-whisper/internal/peerid"
 )
 
@@ -23,6 +24,38 @@ func readSelfPeer() string {
 		return ""
 	}
 	return id
+}
+
+// selfPeer says who speaks when no --from is given: the session's peer (the one
+// whose registry recorded its heartbeat), not the directory's. A shell that has
+// `cd`'d into another peer's project must not sign that peer's name.
+func selfPeer(p store.Paths) (peer string, overrode string) {
+	cwd := readSelfPeer()
+	if own := sessionPeer(p); own != "" && own != cwd {
+		return own, cwd
+	}
+	return cwd, ""
+}
+
+// sessionPeer finds the peer whose session registry knows this session
+// (most recent heartbeat wins), or "" outside a session or when none does.
+func sessionPeer(p store.Paths) string {
+	sid := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+	if !peerid.ValidSession(sid) {
+		return ""
+	}
+	files, _ := filepath.Glob(filepath.Join(filepath.Dir(p.MultiState("x")), "*.json"))
+	best, seen := "", int64(-1)
+	for _, f := range files {
+		peer := strings.TrimSuffix(filepath.Base(f), ".json")
+		if !peerid.Valid(peer) {
+			continue
+		}
+		if e := multi.Load(f).Sessions[sid]; e != nil && e.LastSeen > seen {
+			best, seen = peer, e.LastSeen
+		}
+	}
+	return best
 }
 
 // truncRunes returns s truncated to at most n runes. UTF-8 safe: a byte-slice

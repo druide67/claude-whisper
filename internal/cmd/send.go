@@ -47,9 +47,13 @@ func Send(args []string) int {
 		return errf(1, "Error: message cannot be empty.")
 	}
 
+	p := store.New()
 	from := o.from
 	if from == "" {
-		from = readSelfPeer()
+		var cwdPeer string
+		if from, cwdPeer = selfPeer(p); cwdPeer != "" {
+			fmt.Printf("ℹ️  whisper send: signed %s (this session's peer), not %s (the current directory's). Pass -f to override.\n", from, cwdPeer)
+		}
 	}
 	if from == "" {
 		return errf(1, "Error: not initialized. Run whisper init or use --from.")
@@ -58,7 +62,6 @@ func Send(args []string) int {
 		return errf(1, "Error: corrupted .whisper-peer (got: %s)", from)
 	}
 
-	p := store.New()
 	return sendMessage(p, to, from, content, o)
 }
 

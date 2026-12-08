@@ -36,15 +36,18 @@ func Broadcast(args []string) int {
 	if content == "" {
 		return errf(1, "Error: message cannot be empty.")
 	}
+	p := store.New()
 	from := o.from
 	if from == "" {
-		from = readSelfPeer()
+		var cwdPeer string
+		if from, cwdPeer = selfPeer(p); cwdPeer != "" {
+			fmt.Printf("ℹ️  whisper broadcast: signed %s (this session's peer), not %s (the current directory's). Pass -f to override.\n", from, cwdPeer)
+		}
 	}
 	if !peerid.Valid(from) {
 		return errf(1, "Error: not initialized. Run whisper init or use --from.")
 	}
 
-	p := store.New()
 	pf, err := p.ReadPeers()
 	if err != nil {
 		return errf(1, "Error: read peers.json: %v", err)
