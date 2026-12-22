@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +58,10 @@ type runCtx struct {
 	held     []map[string]any
 	heldMem  map[string]int64 // key "id|reason" → first journaled (run/held/<sid>.json)
 	heldDirt bool
+
+	// Unaddressed mail a non-consuming run left to the running holder: holder
+	// session id → count, announced in one line instead of previewed.
+	waiting map[string]int
 
 	// escalateFull: past the route timeout, an explicit address nobody is proven
 	// to carry is delivered IN FULL under a re-routed banner (default), instead
@@ -364,6 +370,7 @@ func CheckInbox(args []string) int {
 		}
 		journal(p, entry)
 	}
+	fmt.Print(rc.waitingNotice())
 	if count == 0 {
 		return 0
 	}
@@ -497,6 +504,9 @@ func routeByThread(rc *runCtx, f string, m *msg.Message, owner string) action {
 // registry cannot tell who runs, the first consuming session takes it as before.
 func (rc *runCtx) toHolder(m *msg.Message, act action) action {
 	alive, known := rc.runningTargets()
+	if !rc.consume {
+		alive, known = rc.startupTargets()
+	}
 	if !known || rc.sid == "" {
 		return act
 	}
@@ -505,10 +515,39 @@ func (rc *runCtx) toHolder(m *msg.Message, act action) action {
 		author = m.FromSessionID
 	}
 	if h := peerHolder(rc.ms, alive, author); h != "" && h != rc.sid {
+		if !rc.consume {
+			if rc.waiting == nil {
+				rc.waiting = map[string]int{}
+			}
+			rc.waiting[h]++
+		}
 		rc.hold(m, targetOf(m), "not-holder")
 		return actSkip
 	}
 	return act
+}
+
+// startupTargets is runningTargets for a session that has not prompted yet: it is
+// in no peer registry, so it cannot vouch for itself. Its siblings still can, and
+// a preview of mail they will take reads as delivered, then lost.
+func (rc *runCtx) startupTargets() (map[string]bool, bool) {
+	alive, known := provenRunning(rc.ms, rc.now, rc.grace)
+	if known && rc.ms.Sessions[rc.sid] != nil {
+		alive[rc.sid] = true // resumed: known here, maybe not yet in the native registry
+	}
+	return alive, known
+}
+
+// waitingNotice says where the mail this session does not show is waiting, and
+// how to take it. "" when nothing waits.
+func (rc *runCtx) waitingNotice() string {
+	var b strings.Builder
+	for _, h := range slices.Sorted(maps.Keys(rc.waiting)) {
+		fmt.Fprintf(&b, "📭 whisper: %d message(s) wait for session %s, which takes the unaddressed mail of %s. Not shown here, not lost. "+
+			"Tell the user in one line. Only if they ask for that mail in THIS session: whisper holder me (it arrives at their next prompt).\n",
+			rc.waiting[h], holderLabel(rc.ms, h), rc.peer)
+	}
+	return b.String()
 }
 
 // ownMessage reports whether this session wrote m. Same peer only: a session id

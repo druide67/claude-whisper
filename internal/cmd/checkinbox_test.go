@@ -902,3 +902,56 @@ func TestAWakeLockOutLiftsItselfAfterItsHold(t *testing.T) {
 		t.Errorf("a hold under 24 h must not lift a 2 h old trip: %q", out)
 	}
 }
+
+// TestANewSessionIsToldWhereTheMailWaits: a session that has never prompted must
+// not preview mail its sibling will take (it read as delivered, then lost). It
+// says who holds it, and `holder me` moves it here.
+func TestANewSessionIsToldWhereTheMailWaits(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	proj := initPeer(t, "bob")
+	t.Chdir(proj)
+	fakeRegistry(t, "sessMAIN01", "sessNEW001")
+	heartbeatAt(t, p, "bob", "sessMAIN01", "Main", 100)
+	start := func(sid string) string {
+		o, _ := capture(t, `{"hook_event_name":"SessionStart","session_id":"`+sid+`"}`, func() int { return CheckInbox(nil) })
+		return o
+	}
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-wn01", From: "alice", To: "bob", Content: "for-the-holder"})
+
+	out := start("sessNEW001")
+	if strings.Contains(out, "for-the-holder") {
+		t.Fatalf("a session that will not receive the mail must not preview it: %q", out)
+	}
+	if !strings.Contains(out, `1 message(s) wait for session "Main"`) || !strings.Contains(out, "whisper holder me") {
+		t.Fatalf("it must say where the mail waits and how to take it: %q", out)
+	}
+	if out := start("sessMAIN01"); !strings.Contains(out, "for-the-holder") || strings.Contains(out, "wait for session") {
+		t.Fatalf("the holder still gets its preview, without a notice: %q", out)
+	}
+	if countInbox(p, "bob") != 1 {
+		t.Fatal("a session start never consumes")
+	}
+
+	capture(t, ev("sessNEW001", ""), func() int { return CheckInbox(nil) })
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sessNEW001")
+	capture(t, "", func() int { return Holder([]string{"me"}) })
+	if out, _ := capture(t, ev("sessNEW001", ""), func() int { return CheckInbox(nil) }); !strings.Contains(out, "for-the-holder") {
+		t.Fatalf("after `holder me` the mail arrives here: %q", out)
+	}
+}
+
+// TestALoneNewSessionStillPreviews: with no sibling running, nobody else will
+// take the mail, so the preview stays.
+func TestALoneNewSessionStillPreviews(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "alice")
+	t.Chdir(initPeer(t, "bob"))
+	fakeRegistry(t, "sessNEW001")
+	heartbeatAt(t, p, "bob", "sessGONE01", "Gone", 100)
+	putMsg(t, p.Inbox("bob"), &msg.Message{ID: "msg-1000-wn02", From: "alice", To: "bob", Content: "nobody-else"})
+	out, _ := capture(t, `{"hook_event_name":"SessionStart","session_id":"sessNEW001"}`, func() int { return CheckInbox(nil) })
+	if !strings.Contains(out, "nobody-else") || strings.Contains(out, "wait for session") {
+		t.Fatalf("no running sibling: preview, no notice: %q", out)
+	}
+}
