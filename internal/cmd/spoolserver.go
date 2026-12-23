@@ -113,18 +113,14 @@ func spoolDeposit(p store.Paths, peer string) int {
 	if len(payload) > maxPayload {
 		return errf(1, "spool-server: payload too large (> %d bytes) — refused", maxPayload)
 	}
-	var m struct {
-		From, To, ID, Content string
+	// Every check below reads the message as check-inbox will: Go matches keys
+	// whatever their case, so a raw "from" and a second "From" could disagree.
+	// The canonical form is stored, never the client's bytes.
+	parsed, err := msg.Parse(payload)
+	if err != nil {
+		return errf(1, "spool-server: payload not a well-formed whisper message — refused")
 	}
-	// tolerate arbitrary extra fields; only these four are validated
-	var probe map[string]any
-	if json.Unmarshal(payload, &probe) != nil {
-		return errf(1, "spool-server: invalid JSON payload")
-	}
-	m.From, _ = probe["from"].(string)
-	m.To, _ = probe["to"].(string)
-	m.ID, _ = probe["id"].(string)
-	m.Content, _ = probe["content"].(string)
+	m := parsed
 
 	// from-force: identity is bound to the SSH key, never free.
 	if m.From != peer {
@@ -160,13 +156,6 @@ func spoolDeposit(p store.Paths, peer string) int {
 	}
 	if len([]byte(m.Content)) > maxContent {
 		return errf(1, "spool-server: content too large (%d > %d bytes)", len([]byte(m.Content)), maxContent)
-	}
-	// Accept only what check-inbox can later parse: a wrongly-typed field
-	// (e.g. ttl:"x") would otherwise be deposited but silently skipped forever
-	// by the hook's msg.Parse — stuck on the transport path with no sentinel.
-	parsed, err := msg.Parse(payload)
-	if err != nil {
-		return errf(1, "spool-server: payload not a well-formed whisper message — refused")
 	}
 	// The session target arrives from the NETWORK: validate the address
 	// grammar (a crafted title is a conversation-sniping / banner-injection /
@@ -237,11 +226,11 @@ func spoolDeposit(p store.Paths, peer string) int {
 	if _, err := os.Stat(dest); err == nil {
 		return errf(1, "spool-server: id %s already present in inbox/%s — refused (no overwrite)", m.ID, m.To)
 	}
-	var compact bytes.Buffer
-	if json.Compact(&compact, payload) != nil {
+	canonical, err := msg.Marshal(parsed)
+	if err != nil {
 		return errf(1, "spool-server: write failed")
 	}
-	if err := store.AtomicWrite(dest, append(compact.Bytes(), '\n')); err != nil {
+	if err := store.AtomicWrite(dest, canonical); err != nil {
 		return errf(1, "spool-server: write failed: %v", err)
 	}
 	// A deposit that fits again means the backlog condition is resolved.

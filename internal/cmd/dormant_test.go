@@ -509,3 +509,29 @@ func TestSpoolFetchDropsExpiredAndRecordsTheVisit(t *testing.T) {
 		t.Error("retry refused")
 	}
 }
+
+// Go matches JSON keys whatever their case: a second "From" must not slip past
+// checks made on the first one.
+func TestSpoolDepositChecksWhatTheReaderWillSee(t *testing.T) {
+	p := sandbox(t)
+	initPeer(t, "bob")
+	initPeer(t, "carol")
+	runOut(t, Peer, "carol", "retire")
+	dep := func(extra string) int {
+		in := `{"id":"msg-1700000000-aaaa","from":"remote","to":"bob","content":"x"` + extra + `}`
+		_, code := capture(t, in, func() int { return spoolDeposit(p, "remote") })
+		return code
+	}
+	for _, extra := range []string{`,"From":"alice"`, `,"To":"carol"`, `,"ID":"../../x"`, `,"Content":"` + strings.Repeat("y", 17000) + `"`} {
+		if dep(extra) == 0 {
+			t.Errorf("accepted %.30s", extra)
+		}
+	}
+	if dep(`,"Thread":"t","unknown":1`) != 0 {
+		t.Fatal("a harmless extra must pass")
+	}
+	b, _ := os.ReadFile(msgFiles(p.Inbox("bob"))[0])
+	if s := string(b); strings.Contains(s, "Thread") || !strings.Contains(s, `"thread":"t"`) {
+		t.Errorf("the stored form must be canonical, got %s", s)
+	}
+}
