@@ -157,6 +157,10 @@ func CheckInbox(args []string) int {
 		rc.sid = ev.SessionID
 	}
 
+	if rc.consume && rc.sid != "" {
+		evictElsewhere(p, peer, rc.sid)
+	}
+
 	// Serialize against sibling sessions' hooks. A failed lock is never
 	// silent (the '*' seen-set could lose updates) but never blocks delivery.
 	if release, err := store.Lock(p.MultiState(peer)); err == nil {

@@ -70,6 +70,32 @@ func sessionPeer(p store.Paths) string {
 	return best
 }
 
+// outsider reports a session no registry knows: it may sign with the
+// directory's peer, but it will never read that peer's mail.
+func outsider(p store.Paths) bool {
+	return peerid.ValidSession(strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))) && sessionPeer(p) == ""
+}
+
+// evictElsewhere removes sid from every registry but peer's. An entry left in
+// another peer's registry can hold that peer's mailbox while never reading it.
+// One lock at a time, and never with peer's own lock held.
+func evictElsewhere(p store.Paths, peer, sid string) {
+	files, _ := filepath.Glob(filepath.Join(filepath.Dir(p.MultiState("x")), "*.json"))
+	for _, f := range files {
+		if f == p.MultiState(peer) || multi.Load(f).Sessions[sid] == nil {
+			continue
+		}
+		release, err := store.Lock(f)
+		if err != nil {
+			continue // the next prompt tries again
+		}
+		ms := multi.Load(f)
+		ms.Evict(sid)
+		_ = multi.Save(f, ms)
+		release()
+	}
+}
+
 // truncRunes returns s truncated to at most n runes. UTF-8 safe: a byte-slice
 // s[:n] could cut a multibyte character in half and emit invalid UTF-8 into
 // the hook output or a sentinel.

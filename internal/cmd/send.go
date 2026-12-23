@@ -29,6 +29,8 @@ type sendOpts struct {
 	// set by Broadcast on each copy, never by a flag
 	broadcast, aside bool
 	expires          string
+	// signed with the directory's peer by a session that peer never recorded
+	outsider bool
 }
 
 // Send implements:
@@ -62,6 +64,9 @@ func Send(args []string) int {
 		var cwdPeer string
 		if from, cwdPeer = selfPeer(p); cwdPeer != "" {
 			fmt.Printf("ℹ️  whisper send: signed %s (this session's peer), not %s (the current directory's). Pass -f to override.\n", from, cwdPeer)
+		}
+		if o.outsider = from != "" && outsider(p); o.outsider {
+			fmt.Printf("⚠️  whisper send: signed %s (the current directory's peer), but this session was not started in its project: replies go to %s's sessions, not here.\n", from, from)
 		}
 	}
 	if from == "" {
@@ -151,6 +156,9 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 		sessionID = autoReplyTarget(p, parent, to)
 	}
 	fromSID, fromTitle := senderIdentity(p, from)
+	if o.outsider {
+		fromSID, fromTitle = "", "" // a reply addressed to it would wait for nobody
+	}
 	if o.session == "" && sessionID == "" {
 		adviseAmbiguousTarget(p, to, fromSID)
 	}
@@ -325,9 +333,9 @@ func senderIdentity(p store.Paths, from string) (sid, title string) {
 	}
 	// The title was recorded by the hook of the peer whose project this session
 	// runs in — normally `from`, but --from may claim another peer's identity,
-	// so the cwd peer is tried as a fallback before giving up.
+	// so the peer that recorded this session is tried before giving up.
 	candidates := []string{from}
-	if self := readSelfPeer(); self != "" && self != from {
+	if self := sessionPeer(p); self != "" && self != from {
 		candidates = append(candidates, self)
 	}
 	for _, peer := range candidates {

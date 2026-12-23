@@ -52,12 +52,12 @@ func holderLabel(ms *multi.State, sid string) string {
 // Holder implements: whisper holder [--peer P] [<title>|'#idprefix'|me|--clear]
 func Holder(args []string) int {
 	p := store.New()
-	peer, _ := selfPeer(p)
+	peer, cwdPeer := selfPeer(p)
 	arg := ""
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--peer" && i+1 < len(args):
-			peer = args[i+1]
+			peer, cwdPeer = args[i+1], ""
 			i++
 		case args[i] == "-h" || args[i] == "--help":
 			fmt.Println("Usage: whisper holder [--peer P] [<title> | '#idprefix' | me | --clear]")
@@ -68,6 +68,12 @@ func Holder(args []string) int {
 	}
 	if !peerid.Valid(peer) {
 		return errf(1, "Error: no peer here (.whisper-peer) — pass --peer <peer-id>.")
+	}
+	if cwdPeer != "" {
+		if arg != "" && arg != "me" {
+			return errf(1, "Error: this session belongs to %s, the current directory to %s. Say which mailbox: --peer %s or --peer %s.", peer, cwdPeer, peer, cwdPeer)
+		}
+		fmt.Printf("ℹ️  whisper holder: %s (this session's peer), not %s (the current directory's).\n", peer, cwdPeer)
 	}
 	if arg != "" {
 		if code := designateHolder(p, peer, arg); code != 0 {

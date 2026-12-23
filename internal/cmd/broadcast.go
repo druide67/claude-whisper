@@ -60,6 +60,9 @@ func Broadcast(args []string) int {
 		if from, cwdPeer = selfPeer(p); cwdPeer != "" {
 			fmt.Printf("ℹ️  whisper broadcast: signed %s (this session's peer), not %s (the current directory's). Pass -f to override.\n", from, cwdPeer)
 		}
+		if o.outsider = from != "" && outsider(p); o.outsider {
+			fmt.Printf("⚠️  whisper broadcast: signed %s (the current directory's peer), but this session was not started in its project: replies go to %s's sessions, not here.\n", from, from)
+		}
 	}
 	if !peerid.Valid(from) {
 		return errf(1, "Error: not initialized. Run whisper init or use --from.")
@@ -90,7 +93,7 @@ func Broadcast(args []string) int {
 		_, aside := dormantFor(p, id, pf.Peers[id], now)
 		code := sendMessage(p, id, from, content, sendOpts{
 			thread: o.thread, from: from, priority: o.priority, session: o.session, force: true,
-			broadcast: true, aside: aside, expires: expires,
+			broadcast: true, aside: aside, expires: expires, outsider: o.outsider,
 		})
 		if code == 0 {
 			if aside {

@@ -147,22 +147,44 @@ func (s *State) AnyLiveTitled(title string, now, grace int64) bool {
 func (s *State) GC(now, grace int64) (dropped []string) {
 	for sid, e := range s.Sessions {
 		if now-e.LastSeen > grace {
-			delete(s.Sessions, sid)
+			s.drop(sid)
 			dropped = append(dropped, sid)
-			for th, o := range s.Threads {
-				if o == nil || o.SID == sid {
-					delete(s.Threads, th)
-				}
-			}
-			for id, seers := range s.Seen {
-				s.Seen[id] = remove(seers, sid)
-				if len(s.Seen[id]) == 0 {
-					delete(s.Seen, id)
-				}
-			}
 		}
 	}
 	return dropped
+}
+
+// drop forgets a session: its entry, the threads it carried, its seen-marks.
+func (s *State) drop(sid string) {
+	delete(s.Sessions, sid)
+	for th, o := range s.Threads {
+		if o == nil || o.SID == sid {
+			delete(s.Threads, th)
+		}
+	}
+	for id, seers := range s.Seen {
+		s.Seen[id] = remove(seers, sid)
+		if len(s.Seen[id]) == 0 {
+			delete(s.Seen, id)
+		}
+	}
+}
+
+// Evict removes a session that belongs to another peer: unlike GC it also
+// drops the names it left here and its designation as mailbox holder.
+func (s *State) Evict(sid string) {
+	if e := s.Sessions[sid]; e != nil && s.HolderTitle != "" && e.Title == s.HolderTitle {
+		s.HolderTitle = ""
+	}
+	if s.HolderSID == sid {
+		s.HolderSID = ""
+	}
+	for n, o := range s.Names {
+		if o == nil || o.SID == sid {
+			delete(s.Names, n)
+		}
+	}
+	s.drop(sid)
 }
 
 // PruneSeen drops seen-entries whose message no longer exists (exists reports
