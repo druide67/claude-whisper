@@ -14,8 +14,20 @@ import (
 )
 
 // readSelfPeer returns the peer-id from ./.whisper-peer, or "" if absent/invalid.
-func readSelfPeer() string {
-	b, err := os.ReadFile(".whisper-peer")
+func readSelfPeer() string { return readPeerIn(".") }
+
+// hookProject is the project a hook runs for: where Claude Code was started,
+// not where its shell went since (a hook's cwd follows every `cd`).
+func hookProject() string {
+	if d := os.Getenv("CLAUDE_PROJECT_DIR"); filepath.IsAbs(d) {
+		return d
+	}
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
+func readPeerIn(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, ".whisper-peer"))
 	if err != nil {
 		return ""
 	}

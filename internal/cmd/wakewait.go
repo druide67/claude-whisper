@@ -73,7 +73,7 @@ func WakeWait(args []string) int {
 	// The peer-id is normally NOT an argument. The hook lives in
 	// ~/.claude/settings.json, i.e. user scope shared by every project, so a
 	// peer-id frozen in the command line would make every session of every
-	// project watch that one peer's inbox. It is resolved from ./.whisper-peer
+	// project watch that one peer's inbox. It is resolved from the project's .whisper-peer
 	// exactly like check-inbox does. An explicit argument stays supported for
 	// manual runs and tests.
 	peer := ""
@@ -84,7 +84,7 @@ func WakeWait(args []string) int {
 		}
 	}
 	if peer == "" {
-		peer = readSelfPeer()
+		peer = readPeerIn(hookProject())
 	}
 	if peer == "" {
 		// Not a defect, so not a sentinel. The Stop hook is USER scope: it runs

@@ -27,6 +27,7 @@ func sandbox(t *testing.T) store.Paths {
 	dir := t.TempDir()
 	t.Setenv("WHISPER_DIR", dir)
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
 	return store.Paths{Root: dir}
 }
 

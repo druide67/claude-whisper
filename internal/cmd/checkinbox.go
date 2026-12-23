@@ -127,11 +127,11 @@ func CheckInbox(args []string) int {
 
 	p := store.New()
 
-	// Resolve the peer from ./.whisper-peer (absent vs invalid each get their
+	// Resolve the peer from the project's .whisper-peer (absent vs invalid each get their
 	// own fail-loud sentinel).
-	cwd, _ := os.Getwd()
+	cwd := hookProject()
 	sha := shaKey(cwd)
-	rawPeer, statErr := os.ReadFile(".whisper-peer")
+	rawPeer, statErr := os.ReadFile(filepath.Join(cwd, ".whisper-peer"))
 	if statErr != nil {
 		if suggest := suggestPeer(p, cwd); suggest != "" {
 			_ = warn.Write(p, "missing-peer", sha, map[string]any{"cwd": cwd, "suggested_peer": suggest})

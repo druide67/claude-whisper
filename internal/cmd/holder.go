@@ -51,7 +51,9 @@ func holderLabel(ms *multi.State, sid string) string {
 
 // Holder implements: whisper holder [--peer P] [<title>|'#idprefix'|me|--clear]
 func Holder(args []string) int {
-	peer, arg := readSelfPeer(), ""
+	p := store.New()
+	peer, _ := selfPeer(p)
+	arg := ""
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--peer" && i+1 < len(args):
@@ -67,7 +69,6 @@ func Holder(args []string) int {
 	if !peerid.Valid(peer) {
 		return errf(1, "Error: no peer here (.whisper-peer) — pass --peer <peer-id>.")
 	}
-	p := store.New()
 	if arg != "" {
 		if code := designateHolder(p, peer, arg); code != 0 {
 			return code
