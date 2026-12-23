@@ -64,6 +64,9 @@ Repeat for each project with a unique peer-id (e.g. `backend`, `mobile`, `api`).
 | `whisper send -s '#4f3a1c02' <peer-id> "message"` | Target an untitled conversation by the start of its id — the label the hook renders for it |
 | `whisper send -r <msg-id> <peer-id> "message"` | Reply to a message (tracks the reply chain, detects loops) |
 | `whisper broadcast "message"` | Send to all registered peers |
+| `whisper broadcast --until 3d "message"` | An announcement with an end date (`3d`, `12h`, `2026-12-31`): past it, it is archived unread |
+| `whisper broadcast --replace -t <thread> "message"` | Retire your earlier announcements of that thread that nobody has read yet |
+| `whisper peer <id> [retire\|restore\|pin\|unpin]` | Take a project out of service (its mail is refused), bring it back, or keep it from ever going dormant |
 | `whisper list` | List peers with inbox status |
 | `whisper clean [days]` | Remove archived messages older than N days (default: 7) |
 | `whisper doctor` | Diagnose the whole bus: orphan inboxes, stale peers, unresolved warnings |
@@ -71,6 +74,10 @@ Repeat for each project with a unique peer-id (e.g. `backend`, `mobile`, `api`).
 | `whisper wake [on\|off\|status\|reset]` | Autonomous wake-up: arm it, turn it off, see which sessions are watching, clear a locked-out one |
 
 Messages are received automatically — the hook injects them into Claude's context at the next prompt. Empty inbox = silent, zero tokens.
+
+### Projects you rarely open
+
+A project without a prompt for 14 days (`WHISPER_DORMANT_DAYS`, `0` = never) is **dormant**. Broadcasts no longer pile up in its inbox: they are set aside, and its next prompt gets one short digest, minus the announcements whose end date has passed. Messages sent to it directly still wait in its inbox, untouched. It becomes active again by itself. `whisper list` shows who is dormant, pinned or retired.
 
 ## Message format
 

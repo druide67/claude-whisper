@@ -46,6 +46,9 @@ func List(args []string) int {
 		} else if cwd, _ := e["cwd"].(string); cwd != "" {
 			loc = collapseHome(cwd)
 		}
+		if s := peerState(p, id, e, time.Now()); s != "" {
+			loc += "   (" + s + ")"
+		}
 		fmt.Printf("%-24s %3d pending   %s\n", id, pendingCount(p, id), loc)
 		if showSessions {
 			ms := multi.Load(p.MultiState(id))

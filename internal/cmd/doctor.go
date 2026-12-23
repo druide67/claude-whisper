@@ -235,10 +235,28 @@ func (d *doctorRun) audit() int {
 			if err != nil {
 				continue
 			}
+			if isRetired(d.p, pf, id) {
+				continue
+			}
+			if days, ok := dormantFor(d.p, id, e, time.Now()); ok {
+				d.info("%s : dormant for %dd (announcements set aside)", id, days)
+				continue
+			}
 			if t.Before(cutoff) {
 				stale++
 				d.emitWarn("%s : last_seen=%s (%dd ago)", id, ls, int(time.Since(t).Hours()/24))
 			}
+		}
+	}
+	aside, _ := os.ReadDir(filepath.Join(d.p.Root, "dormant"))
+	for _, e := range aside {
+		if !peersExist {
+			break // unreadable registry: reported above
+		}
+		n := len(msgFiles(d.p.Dormant(e.Name())))
+		if _, remote := pf.Peers[e.Name()]["transport"]; n > 0 && (remote || !pf.IsRegistered(e.Name())) {
+			stale++
+			d.emitWarn("dormant/%s holds %d announcement(s) nobody will read: whisper rehome %s <peer>", e.Name(), n, e.Name())
 		}
 	}
 	if stale == 0 {
@@ -802,6 +820,7 @@ func messageOnDisk(p store.Paths, id string) bool {
 	name := id + ".json"
 	for _, pat := range []string{
 		filepath.Join(p.Root, "inbox", "*", name),
+		filepath.Join(p.Root, "dormant", "*", name),
 		filepath.Join(p.Root, "run", "claims", "*", name),
 		filepath.Join(p.Root, "run", "processing", "*", name),
 		filepath.Join(p.Archive(), name),

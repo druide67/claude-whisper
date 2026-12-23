@@ -64,6 +64,7 @@ func SpoolServer(args []string) int {
 // line). It does NOT consume. Corrupt files are surfaced via a sentinel rather
 // than skipped forever.
 func spoolFetch(p store.Paths, peer string) int {
+	touchRemote(p, peer)
 	entries, err := os.ReadDir(p.Inbox(peer))
 	if err != nil {
 		return 0 // no inbox yet = nothing pending
@@ -75,8 +76,17 @@ func spoolFetch(p store.Paths, peer string) int {
 		}
 		f := filepath.Join(p.Inbox(peer), e.Name())
 		b, err := os.ReadFile(f)
+		if os.IsNotExist(err) {
+			continue // confirmed or withdrawn since the listing
+		}
 		if err != nil {
 			_ = warn.Write(p, "spool-unreadable", shaKey(f), map[string]any{"peer": peer, "file": f})
+			continue
+		}
+		if m, err := msg.Parse(b); err == nil && m.Expired(time.Now()) {
+			if ids, _ := withdraw(p, peer, []string{f}); len(ids) > 0 {
+				journal(p, map[string]any{"ev": "fetch", "peer": peer, "expired": ids})
+			}
 			continue
 		}
 		var compact bytes.Buffer
@@ -130,6 +140,9 @@ func spoolDeposit(p store.Paths, peer string) int {
 	pf, err := p.ReadPeers()
 	if err != nil || !pf.IsRegistered(m.To) {
 		return errf(1, "spool-server: unknown peer 'to=%s'", m.To)
+	}
+	if isRetired(p, pf, m.To) {
+		return errf(1, "spool-server: peer 'to=%s' is retired", m.To)
 	}
 	if !peerid.ValidMsgID(m.ID) {
 		return errf(1, "spool-server: invalid message id")
@@ -190,6 +203,11 @@ func spoolDeposit(p store.Paths, peer string) int {
 			return errf(1, "spool-server: invalid from_session: %v", err)
 		}
 	}
+	if parsed.Expires != "" {
+		if _, err := time.Parse(time.RFC3339, parsed.Expires); err != nil || !parsed.Broadcast {
+			return errf(1, "spool-server: expires must be an RFC 3339 date on a broadcast — refused")
+		}
+	}
 	// returned_by is written by NOBODY: the `whisper return` verb that filled it
 	// was withdrawn (27/07/2026 review), and no sender has ever had a reason to
 	// pre-fill the list of sessions a message was handed back by. A remote peer
@@ -208,6 +226,9 @@ func spoolDeposit(p store.Paths, peer string) int {
 	if fileExists(filepath.Join(p.Archive(), base)) {
 		fmt.Printf("deposited %s\n", m.ID) // idempotent: already delivered
 		return 0
+	}
+	if parsed.Expired(time.Now()) { // after the archive check: a retry stays idempotent
+		return errf(1, "spool-server: this announcement is past its end date — refused")
 	}
 	if inFlight(p, base) {
 		return errf(1, "spool-server: id %s is currently being delivered — refused (retry later)", m.ID)
@@ -304,4 +325,23 @@ func spoolConfirm(p store.Paths, peer, id string) int {
 	}
 	fmt.Printf("confirmed %s\n", id)
 	return 0
+}
+
+// touchRemote records that a remote peer came for its mail: the only sign of life
+// it gives here. At most one write per five minutes, whatever its polling pace.
+func touchRemote(p store.Paths, peer string) {
+	now := time.Now()
+	fresh := func(pf *store.PeersFile) bool {
+		ls, _ := pf.Peers[peer]["last_seen"].(string)
+		t, err := time.Parse(time.RFC3339, ls)
+		return !pf.IsRegistered(peer) || (err == nil && now.Sub(t) < 5*time.Minute)
+	}
+	if pf, err := p.ReadPeers(); err != nil || fresh(pf) {
+		return
+	}
+	_ = p.UpdatePeers(func(pf *store.PeersFile) {
+		if pf.IsRegistered(peer) {
+			pf.TouchLastSeen(peer, now)
+		}
+	})
 }

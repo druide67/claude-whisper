@@ -28,13 +28,14 @@ go build -o ~/.local/bin/whisper ./cmd/whisper   # install locally
 whisper init <peer-id> [project-dir] [--wake]   # autonomous wake is OPT-IN
 whisper send [-t thread] [-f from] [-r reply-to] [-s title|'#idprefix'|'*'] [-p normal|urgent] [-F] <peer> "message"
                                   # -F also overrides the send gate (a -s nobody carries while live sessions are proven)
-whisper broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] "message"
+whisper broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] [--until 3d] [--replace] "message"
                                   # exit 1 if ANY recipient was refused (partial send)
 whisper list [--sessions]
 whisper clean [days]
 whisper doctor [--fix] [--yes] [--list-orphans]
 whisper holder [--peer P] [<title>|'#idprefix'|me|--clear]   # who takes the peer's unaddressed mail
 whisper rehome <wrong-peer> <correct-peer> [--yes]
+whisper peer <id> [retire|restore|pin|unpin]   # out of service / back / never dormant
 whisper wake [on|off|status|reset [<session-id>|--all]]   # kill switch, who is watching, clear a lock-out
 ```
 
@@ -100,6 +101,18 @@ Several Claude Code conversations can share one project/peer; a message can targ
 - Renames re-identify: a message sent to your OLD title before you renamed still finds you (bounded by the rename observation instant).
 - **Generated names and the name memory** (`internal/multi/names.go`). Every session gets a stable generated name `~word` at its first heartbeat (`auto`), unique within its peer: it is the address of an untitled session, an alias of a titled one, and what `send` stamps as `from_session` for an untitled sender — so the banner shows a name a reader can answer. `names` in `state/multi/<peer>.json` remembers every title and generated name a session carried → its last carrier, for `WHISPER_NAME_RETENTION_DAYS` (30) — well past the 36 h session GC. A message to a name goes to its last carrier while no running session carries it (any rename ago); the send gate treats a remembered name as a closed window, never as a typo; `list --sessions` shows remembered names.
 
+### Dormant, pinned and retired peers (`internal/cmd/dormant.go`)
+
+Measured on rarely opened projects: over half of the waiting mail was expired announcements, a third was general rules, a tenth was really for them.
+
+- **Dormant is derived, never stored**: a local peer whose last prompt (newest session heartbeat, else `last_seen`, which an editor also refreshes) is older than `WHISPER_DORMANT_DAYS` (14, `0` = off), neither `pinned` nor `retired`. No known date, or a transport peer: never dormant.
+- **Only `broadcast` changes**: its copy goes to `dormant/<peer>/`. A direct `send` still lands in the inbox and says the peer is dormant.
+- **One digest** (`takeDigest`), at the first consuming prompt of the session that takes the peer's unaddressed mail: 20 lines at most, the rest counted, a cut line says so, everything moved to `archive/` with a fresh mtime (retention starts at the digest) and journaled under `digest`.
+- **`expires`** (`broadcast --until`) is honoured everywhere: archived unread, counted in one line, journaled under `expired`, never woken for. An unreadable date never expires. `ttl` stays inert.
+- **Remote peers** are never dormant: `spool-server fetch` archives expired announcements itself and stamps `last_seen` (one write per five minutes at most), the only sign of life a remote peer gives.
+- **`--replace`** archives the sender's earlier pending copies of the same thread, recognised by the `broadcast` mark: a direct message can never match. It holds the recipient's state lock and counts only the files it moved itself. Journaled under `replaced`.
+- **`retired`** refuses `send` (even with `-F`), spool deposits and rehoming; mail already in the inbox stays deliverable, and a session opened there is told at its first prompt. An unreadable flag file lets mail through, with a warning to the sender and a `peer-flags` sentinel.
+
 ### Autonomous wake (the `Stop` hook)
 
 Passive delivery waits for a human prompt: measured: p50 33 min and p90 13.6 h. `whisper wake-wait` closes that gap by using the documented `asyncRewake` contract — a `Stop` hook that exits 2 starts a new turn — proven end-to-end the same day (3.1 s from file creation to the model speaking, no keystroke). Rules, all learned that day:
@@ -137,14 +150,17 @@ Passive delivery waits for a human prompt: measured: p50 33 min and p90 13.6 h. 
 
 Four more optional fields carry the addressing (all absent in the historical format, which stays byte-identical): `session`/`session_id` say WHICH session of the recipient must read it (see Session routing), `from_session_id`/`from_session` say which session wrote it — filled by `send` on every message, no flag involved, so a reply can find the conversation that asked.
 
-A fifth, `returned_by[]`, is RESERVED and inert: the `whisper return` verb that wrote it was withdrawn (it resurrected an already-delivered message from the global archive on an id alone, so the session that had acted on it could get it a second time). Delivery ignores the field and `spool deposit` refuses a message carrying one — a list of session ids that suppresses a delivery is a field only a reader may ever write, and no reader writes it any more.
+Announcements carry `broadcast: true` and, with `--until`, `expires` (RFC 3339), honoured on announcements only.
+
+Another, `returned_by[]`, is RESERVED and inert: the `whisper return` verb that wrote it was withdrawn (it resurrected an already-delivered message from the global archive on an id alone, so the session that had acted on it could get it a second time). Delivery ignores the field and `spool deposit` refuses a message carrying one — a list of session ids that suppresses a delivery is a field only a reader may ever write, and no reader writes it any more.
 
 ### The filesystem contract
 
 The on-disk layout is a public interface — external tools (menu-bar apps, editor extensions) read it directly. Treat any change to these as a breaking change:
 - **`run/` is ephemeral and machine-local, `state/` is persistent and synchronizable** — the split external readers rely on (the VS Code extension writes `run/.stignore` so Syncthing skips it). Anything naming a pid, a flock or a live process belongs under `run/`: replicating one host's locks onto another makes them look unheld there, and the resulting "cleanup" travels back and lets a second watcher arm beside a live one. The wake runtime moved from `state/wake/` to `run/wake/` for exactly that; readers still scan the old location so a watcher armed by an older binary stays visible and killable, and nothing is ever written there again
 - `~/.claude-whisper/peers.json` — registry (`registered`, `last_seen`, `cwd`, optional `transport`)
-- `inbox/<peer>/msg-*.json`, `archive/`
+- `state/peer-flags.json` — `{peer: {retired, pinned}}`, set by `whisper peer`; kept out of `peers.json`, whose entries an editor extension rewrites whole. A `retired: true` set by hand there is still honoured
+- `inbox/<peer>/msg-*.json`, `archive/`, `dormant/<peer>/msg-*.json` (announcements set aside for a dormant peer)
 - `state/config.json` — `{autoGlobal, modePerPeer}` (delivery modes for UI integrations)
 - `state/recent-sends.json` — anti-duplicate ledger
 - `state/pair-ledger.json` — sliding-window ledger of the anti-loop pair circuit breaker
@@ -168,7 +184,7 @@ Plain text on stdout (exit code 0). This is the documented injection path for `U
 - Validation only via `internal/peerid` (peer-id: `^[a-zA-Z0-9][a-zA-Z0-9-]*$`)
 - Sentinels only via `internal/warn`; a resolved condition must clear its sentinel
 - Hook stays fast: no network calls, no subprocess spawning in `check-inbox`
-- Tunables are env vars with safe defaults (`WHISPER_DIR`, `WHISPER_DUP_WINDOW`, `WHISPER_INLINE_MAX`, `WHISPER_OUTPUT_MAX`, `WHISPER_HOP_MAX`, `WHISPER_HOP_HARD`, `WHISPER_SESSION_GRACE`, `WHISPER_ROUTE_TIMEOUT`, `WHISPER_PAIR_SOFT`, `WHISPER_PAIR_HARD`, `WHISPER_PAIR_WINDOW`, `WHISPER_MAX_CONTENT_BYTES`, `WHISPER_MAX_PAYLOAD_BYTES`, `WHISPER_SPOOL_MAX_PENDING`, `WHISPER_STALE_DAYS`, `WHISPER_WAKE_TTL`, `WHISPER_WAKE_POLL_MS`, `WHISPER_WAKE_LAG`, `WHISPER_ESCALATE_MODE` = `full`|`metadata`); a non-numeric or unknown value clamps to the default and never disables a safety mechanism
+- Tunables are env vars with safe defaults (`WHISPER_DIR`, `WHISPER_DUP_WINDOW`, `WHISPER_INLINE_MAX`, `WHISPER_OUTPUT_MAX`, `WHISPER_HOP_MAX`, `WHISPER_HOP_HARD`, `WHISPER_SESSION_GRACE`, `WHISPER_ROUTE_TIMEOUT`, `WHISPER_PAIR_SOFT`, `WHISPER_PAIR_HARD`, `WHISPER_PAIR_WINDOW`, `WHISPER_MAX_CONTENT_BYTES`, `WHISPER_MAX_PAYLOAD_BYTES`, `WHISPER_SPOOL_MAX_PENDING`, `WHISPER_STALE_DAYS`, `WHISPER_DORMANT_DAYS`, `WHISPER_WAKE_TTL`, `WHISPER_WAKE_POLL_MS`, `WHISPER_WAKE_LAG`, `WHISPER_ESCALATE_MODE` = `full`|`metadata`); a non-numeric or unknown value clamps to the default and never disables a safety mechanism
   - wake tunables: `WHISPER_WAKE_TTL` (3600 s — how long a watcher lives; `init` writes the `Stop` hook `timeout` just above it), `WHISPER_WAKE_BLIND_TTL` (300 s — the leash when the session registry cannot identify us), `WHISPER_WAKE_POLL_MS` (500 ms — the safety tick: kill switch + owner liveness, and the poll interval on non-darwin), `WHISPER_WAKE_LAG` (60 s — the window in which a delivery must follow a wake-up, for `doctor` and for the announcement memory), `WHISPER_WAKE_BUDGET` (12 wake-ups per session per hour), `WHISPER_WAKE_TRIP` (48 per 24 h → hard lock-out), `WHISPER_WAKE_TRIP_HOLD` (86400 s — how long that lock-out lasts; lower values are raised to it, `0` = until a human clears it), `WHISPER_WAKE_RETRY` (2 — announcements of one message to one session when no delivery follows), `WHISPER_WAKE_SURFACES` (extra `CLAUDE_CODE_ENTRYPOINT` values to treat as attended)
 
 ## Known technical constraints

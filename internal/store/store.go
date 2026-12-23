@@ -31,13 +31,16 @@ func New() Paths {
 }
 
 func (p Paths) Inbox(peer string) string { return filepath.Join(p.Root, "inbox", peer) }
-func (p Paths) Archive() string          { return filepath.Join(p.Root, "archive") }
-func (p Paths) State() string            { return filepath.Join(p.Root, "state") }
-func (p Paths) Warnings() string         { return filepath.Join(p.Root, "state", "warnings") }
-func (p Paths) PeersFile() string        { return filepath.Join(p.Root, "peers.json") }
-func (p Paths) ConfigFile() string       { return filepath.Join(p.Root, "state", "config.json") }
-func (p Paths) RecentSends() string      { return filepath.Join(p.Root, "state", "recent-sends.json") }
-func (p Paths) PairLedger() string       { return filepath.Join(p.Root, "state", "pair-ledger.json") }
+
+// Dormant holds the announcements set aside for a peer that stopped prompting.
+func (p Paths) Dormant(peer string) string { return filepath.Join(p.Root, "dormant", peer) }
+func (p Paths) Archive() string            { return filepath.Join(p.Root, "archive") }
+func (p Paths) State() string              { return filepath.Join(p.Root, "state") }
+func (p Paths) Warnings() string           { return filepath.Join(p.Root, "state", "warnings") }
+func (p Paths) PeersFile() string          { return filepath.Join(p.Root, "peers.json") }
+func (p Paths) ConfigFile() string         { return filepath.Join(p.Root, "state", "config.json") }
+func (p Paths) RecentSends() string        { return filepath.Join(p.Root, "state", "recent-sends.json") }
+func (p Paths) PairLedger() string         { return filepath.Join(p.Root, "state", "pair-ledger.json") }
 func (p Paths) MultiState(peer string) string {
 	return filepath.Join(p.Root, "state", "multi", peer+".json")
 }

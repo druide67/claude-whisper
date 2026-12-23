@@ -97,6 +97,7 @@ func Init(args []string) int {
 		}); err != nil {
 			return errf(1, "Error: write peers.json: %v", err)
 		}
+		moveDormant(p, peer)
 		fmt.Printf("📡 Transport peer registered: %s (transport=%s)\n", peer, transportType)
 		fmt.Printf("   Inbox: %s\n", p.Inbox(peer))
 		fmt.Println("   Remote peer: no .whisper-peer, no hook. Drained by `whisper spool-server` over SSH.")

@@ -170,8 +170,10 @@ func CheckInbox(args []string) int {
 	// Own identity: session_title from the event, CONFIRMED against the tail
 	// of the transcript (the event value can lag one beat behind a UI rename —
 	// observed live; the transcript record is written immediately).
+	firstPrompt := false
 	if rc.sid != "" {
 		rc.title = resolveTitle(ev)
+		firstPrompt = rc.ms.Sessions[rc.sid] == nil
 		if rc.consume {
 			rc.ms.Heartbeat(rc.sid, rc.title, rc.now)
 			rc.ms.PruneNames(rc.now - int64(envInt("WHISPER_NAME_RETENTION_DAYS", 30))*86400)
@@ -194,6 +196,12 @@ func CheckInbox(args []string) int {
 		_ = p.UpdatePeers(func(pf *store.PeersFile) { pf.TouchLastSeen(peer, time.Now()) })
 	}
 
+	if consume && firstPrompt {
+		if pf, err := p.ReadPeers(); err == nil && isRetired(p, pf, peer) {
+			fmt.Printf("⚠ whisper: peer %s is RETIRED: mail to it is refused and announcements skip it. Tell the user; back in service: whisper peer %s restore\n", peer, peer)
+		}
+	}
+
 	// A wake lock-out must be seen where its session reads: at every prompt, and
 	// in the sentinels, until it is lifted. Silent, it can last for weeks.
 	if rc.consume && rc.sid != "" && wakeTrippedFor(p, rc.sid, true) {
@@ -208,7 +216,8 @@ func CheckInbox(args []string) int {
 	}
 
 	files := collectMessages(p, peer)
-	if len(files) == 0 {
+	digest, digested, expired := rc.takeDigest()
+	if len(files) == 0 && len(digested)+len(expired) == 0 {
 		if rc.consume && rc.sid != "" {
 			rc.saveHeld() // an empty inbox is exactly when the hold memory is stale
 		}
@@ -224,6 +233,7 @@ func CheckInbox(args []string) int {
 		act action
 	}
 	hopHard := envInt("WHISPER_HOP_HARD", 20)
+	var consumed []string
 	var items []item
 	for _, f := range files {
 		m, ok := readMsg(p, f)
@@ -258,6 +268,18 @@ func CheckInbox(args []string) int {
 			}
 			continue
 		}
+		if m.Expired(time.Unix(rc.now, 0)) {
+			if consume && archiveMsg(p, f) {
+				if len(rc.ms.Seen[m.ID]) > 0 {
+					consumed = append(consumed, m.ID+"(expired)") // a session read it
+				} else {
+					expired = append(expired, m.ID)
+				}
+				rc.ms.Forget(m.ID)
+				warn.Clear(p, "unrouted-pending", msgKey(f))
+			}
+			continue
+		}
 		if act := route(rc, f, m); act != actSkip {
 			items = append(items, item{f, m, act})
 		}
@@ -269,11 +291,18 @@ func CheckInbox(args []string) int {
 	hopMax := envInt("WHISPER_HOP_MAX", 8)
 
 	var context strings.Builder
-	var consumed []string
 	var rendered []string  // every id put on stdout, consumed or not
 	var escalated []string // sentinel keys to clear once the banner is out
 	senders := map[string]any{}
 	count, pending := 0, 0
+	context.WriteString(digest) // first, so it counts against the output budget
+	if len(expired) > 0 {
+		ids := strings.Join(expired[:min(len(expired), 5)], ", ")
+		if len(expired) > 5 {
+			ids += ", …"
+		}
+		fmt.Fprintf(&context, "\n> _(%d announcement(s) past their end date, archived unread: %s)_", len(expired), ids)
+	}
 
 	for i, it := range items {
 		// Body computation is PURE (no consumption): the budget check must
@@ -286,7 +315,7 @@ func CheckInbox(args []string) int {
 		case actFallback:
 			body = fallbackBanner(rc, it.f, it.m) + body
 		}
-		if count > 0 && context.Len()+len(body) > outputMax {
+		if (count > 0 || digest != "") && context.Len()+len(body) > outputMax {
 			pending = len(items) - i // nothing consumed for deferred items
 			break
 		}
@@ -339,7 +368,7 @@ func CheckInbox(args []string) int {
 		rc.saveHeld()
 	}
 
-	if count > 0 || len(consumed) > 0 || len(rc.held) > 0 {
+	if count > 0 || len(consumed) > 0 || len(rc.held) > 0 || len(digested)+len(expired) > 0 {
 		entry := map[string]any{
 			"ev": ev.Name, "sid": rc.sid, "title": rc.title, "peer": peer,
 			"consume": consume, "rendered": count, "consumed": consumed,
@@ -351,6 +380,12 @@ func CheckInbox(args []string) int {
 			if evTitle := peerid.NormalizeTitle(ev.SessionTitle); evTitle != "" && evTitle != rc.title {
 				entry["own_title_event"] = truncRunes(evTitle, 64)
 			}
+		}
+		if len(digested) > 0 {
+			entry["digest"] = digested
+		}
+		if len(expired) > 0 {
+			entry["expired"] = expired
 		}
 		// A non-consuming pass (SessionStart & co) used to journal only a
 		// count, so the audit trail could not say WHICH messages it had put
@@ -371,7 +406,7 @@ func CheckInbox(args []string) int {
 		journal(p, entry)
 	}
 	fmt.Print(rc.waitingNotice())
-	if count == 0 {
+	if context.Len() == 0 {
 		return 0
 	}
 	fmt.Print(renderOutput(context.String(), count, pending))
@@ -1308,6 +1343,9 @@ func renderOutput(context string, count, pending int) string {
 	} else {
 		header = fmt.Sprintf("━━━ 📨 whisper — %d message(s) ━━━", count)
 	}
+	if count == 0 {
+		header = "━━━ 📨 whisper ━━━" // a digest or an expiry notice only
+	}
 	return header + context + "\n━━━\n" +
 		"INSTRUCTION: Display these whisper messages to the user BEFORE answering their prompt. Use the markdown format above as-is. If a message references a path (Read /path/…), read it only if relevant to the current prompt.\n" +
 		"PRIORITY: If you are in the middle of a task, finish it before acting on a whisper — unless the whisper is directly relevant to the task at hand (then integrate it). Never branch off onto a whisper unrelated to your current work.\n"
@@ -1434,6 +1472,9 @@ func collectMessages(p store.Paths, peer string) []string {
 // — the behaviour until 26/07/2026 — stalled it forever with nothing to see.
 func readMsg(p store.Paths, f string) (*msg.Message, bool) {
 	b, err := os.ReadFile(f)
+	if os.IsNotExist(err) {
+		return nil, false // taken or withdrawn since the listing
+	}
 	if err != nil {
 		_ = warn.Write(p, "undeliverable", msgKey(f), map[string]any{
 			"file": f, "reason": "unreadable", "error": err.Error(),

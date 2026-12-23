@@ -43,18 +43,16 @@ func Rehome(args []string) int {
 	if !pf.IsRegistered(correct) {
 		return errf(1, "Error: target peer %q is not registered (whisper init it first).", correct)
 	}
+	if isRetired(p, pf, correct) {
+		return errf(1, "Error: target peer %q is retired (whisper peer %s restore).", correct, correct)
+	}
 
 	srcDir := p.Inbox(wrong)
-	entries, err := os.ReadDir(srcDir)
-	if err != nil {
+	aside := msgFiles(p.Dormant(wrong)) // announcements it never got a digest of
+	if _, err := os.ReadDir(srcDir); err != nil && len(aside) == 0 {
 		return errf(1, "Error: no inbox for %q (%v).", wrong, err)
 	}
-	var msgs []string
-	for _, e := range entries {
-		if isMsg(e.Name()) {
-			msgs = append(msgs, e.Name())
-		}
-	}
+	msgs := append(msgFiles(srcDir), aside...)
 	if len(msgs) == 0 {
 		return errf(1, "Nothing to rehome: inbox/%s has no messages.", wrong)
 	}
@@ -65,8 +63,12 @@ func Rehome(args []string) int {
 	}
 
 	moved := 0
-	for _, name := range msgs {
-		b, err := os.ReadFile(filepath.Join(srcDir, name))
+	for _, f := range msgs {
+		dst := p.Inbox(correct)
+		if _, remote := pf.Peers[correct]["transport"]; filepath.Dir(f) == p.Dormant(wrong) && !remote {
+			dst = p.Dormant(correct)
+		}
+		b, err := os.ReadFile(f)
 		if err != nil {
 			continue
 		}
@@ -79,13 +81,14 @@ func Rehome(args []string) int {
 		if err != nil {
 			continue
 		}
-		if store.AtomicWrite(filepath.Join(p.Inbox(correct), name), out) == nil {
-			_ = os.Remove(filepath.Join(srcDir, name))
+		if store.AtomicWrite(filepath.Join(dst, filepath.Base(f)), out) == nil {
+			_ = os.Remove(f)
 			moved++
 		}
 	}
 	// remove now-empty source dir (best-effort)
 	_ = os.Remove(srcDir)
+	_ = os.Remove(p.Dormant(wrong))
 	fmt.Printf("🏠 whisper rehome: moved %d message(s) inbox/%s → inbox/%s.\n", moved, wrong, correct)
 	return 0
 }

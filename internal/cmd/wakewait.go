@@ -518,6 +518,9 @@ func scanForWake(p store.Paths, peer, sid string, announced map[string]bool, cac
 		if announced[m.ID] {
 			continue // hand-written file whose name disagrees with its id
 		}
+		if m.Expired(time.Now()) {
+			continue // check-inbox will archive it unread
+		}
 		if m.From == peer && m.FromSessionID == sid {
 			continue // its own message: delivery never hands it back, so no wake either
 		}

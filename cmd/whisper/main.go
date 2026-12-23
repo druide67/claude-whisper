@@ -42,6 +42,7 @@ func run(argv0 string, args []string) int {
 		"spool-server": cmd.SpoolServer,
 		"doctor":       cmd.Doctor,
 		"holder":       cmd.Holder,
+		"peer":         cmd.Peer,
 	}[name]
 	if !ok {
 		switch name {
@@ -63,7 +64,12 @@ Usage: whisper <command> [args]
 
 Commands:
   send [-t thread] [-f from] [-r reply-to] [-s session|'*'] [-p normal|urgent] [-F] <peer> <message>
-  broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] <message>
+  broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*']
+            [--until 3d|12h|2006-01-02] [--replace] <message>
+                         (--until: archived unread past that date; --replace:
+                          retires your earlier unread ones of the thread)
+  peer <peer-id> [retire|restore|pin|unpin]
+                         (retired: mail refused; pinned: never dormant)
   list [--sessions]
   clean [days]
   init <peer-id> [project-dir] [--wake] | <peer-id> --transport <type> [--ssh-alias X] [--key-path Y]

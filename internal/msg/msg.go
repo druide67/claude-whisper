@@ -72,6 +72,21 @@ type Message struct {
 	// ids that suppresses a delivery is a field only a reader may ever write, and
 	// there is no reader writing it any more.
 	ReturnedBy []string `json:"returned_by,omitempty"`
+
+	// Broadcast marks an announcement sent to every peer, the only kind that
+	// `broadcast --replace` may retire.
+	Broadcast bool `json:"broadcast,omitempty"`
+	// Expires is the end date of an announcement (RFC 3339). Past it, the
+	// message is archived instead of rendered. Unlike TTL, it is honoured.
+	Expires string `json:"expires,omitempty"`
+}
+
+// Expired reports whether an announcement carries an end date that has passed;
+// a message to one peer never expires. An
+// unreadable date never expires: showing it late beats losing it.
+func (m *Message) Expired(now time.Time) bool {
+	t, err := time.Parse(time.RFC3339, m.Expires)
+	return err == nil && m.Broadcast && now.After(t)
 }
 
 // Target reports which single session this message is addressed to, and how.

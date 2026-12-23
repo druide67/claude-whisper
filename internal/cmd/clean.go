@@ -72,6 +72,22 @@ func Clean(args []string) int {
 		days = 0
 	}
 
+	// Announcements set aside for a dormant peer and past their end date will
+	// never be listed: archive them now, so they do not pile up.
+	if dirs, err := os.ReadDir(filepath.Join(p.Root, "dormant")); err == nil {
+		for _, d := range dirs {
+			var past []string
+			for _, f := range msgFiles(p.Dormant(d.Name())) {
+				if m, ok := peekMsg(f); ok && m.Expired(time.Now()) {
+					past = append(past, f)
+				}
+			}
+			if ids, _ := withdraw(p, d.Name(), past); len(ids) > 0 {
+				journal(p, map[string]any{"ev": "clean", "peer": d.Name(), "expired": ids})
+			}
+		}
+	}
+
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
 
 	entries, err := os.ReadDir(p.Archive())

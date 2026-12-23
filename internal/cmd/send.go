@@ -23,6 +23,12 @@ import (
 type sendOpts struct {
 	thread, from, replyTo, session, priority string
 	force                                    bool
+	// broadcast only: end date, retire earlier announcements of the thread
+	until   string
+	replace bool
+	// set by Broadcast on each copy, never by a flag
+	broadcast, aside bool
+	expires          string
 }
 
 // Send implements:
@@ -36,6 +42,9 @@ func Send(args []string) int {
 	}
 	if len(rest) < 2 {
 		return errf(1, "Usage: whisper send [-t thread] [-f from] [-r reply-to] [-s session|'*'] [-p normal|urgent] [-F] <peer> <message>")
+	}
+	if o.until != "" || o.replace || strayFlag(rest) != "" {
+		return errf(1, "Error: --until and --replace belong to whisper broadcast: a message to one peer neither expires nor replaces another.")
 	}
 	to := rest[0]
 	content := strings.Join(rest[1:], " ")
@@ -106,6 +115,14 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 				fmt.Fprintf(os.Stderr, "       Known peers: %s\n", known)
 				fmt.Fprintf(os.Stderr, "       Check spelling, run whisper list, or use --force for a new peer.\n")
 				return 1
+			}
+		}
+		if err == nil && isRetired(p, pf, to) {
+			return errf(1, "Error: peer %q is retired, nobody reads its mail. Refused (nothing was queued).\n       Back in service: whisper peer %s restore", to, to)
+		}
+		if err == nil && !o.broadcast {
+			if days, ok := dormantFor(p, to, pf.Peers[to], time.Now()); ok {
+				fmt.Printf("💤 whisper send: %s is dormant (last prompt %d days ago): the message waits for its next session.\n", to, days)
 			}
 		}
 	}
@@ -181,12 +198,17 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 		Thread: o.thread, InReplyTo: o.replyTo,
 		Session: o.session, SessionID: sessionID,
 		FromSessionID: fromSID, FromSession: fromTitle,
+		Broadcast: o.broadcast, Expires: o.expires,
+	}
+	dir := p.Inbox(to)
+	if o.aside {
+		dir = p.Dormant(to)
 	}
 	b, err := msg.Marshal(m)
 	if err != nil {
 		return errf(1, "Error: marshal: %v", err)
 	}
-	if err := store.AtomicWrite(filepath.Join(p.Inbox(to), id+".json"), b); err != nil {
+	if err := store.AtomicWrite(filepath.Join(dir, id+".json"), b); err != nil {
 		return errf(1, "Error: write message: %v", err)
 	}
 	dedup.commit() // queued for real: only now may it block an identical retry
@@ -195,6 +217,10 @@ func sendMessage(p store.Paths, to, from, content string, o sendOpts) int {
 	info := ""
 	if o.thread != "" {
 		info = fmt.Sprintf(" [%s hop=%d]", o.thread, hop)
+	}
+	if o.aside {
+		fmt.Printf("💤 whisper → %s%s: dormant, set aside for its digest (%s)\n", to, info, id)
+		return 0
 	}
 	fmt.Printf("📤 whisper → %s%s: sent (%s)\n", to, info, id)
 	return 0
@@ -256,6 +282,15 @@ func parseSendFlags(args []string, o *sendOpts) ([]string, error) {
 			}
 			o.priority = args[i+1]
 			i += 2
+		case "--until":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--until needs a value (3d, 12h, 2006-01-02)")
+			}
+			o.until = args[i+1]
+			i += 2
+		case "--replace":
+			o.replace = true
+			i++
 		case "-F", "--force":
 			o.force = true
 			i++
@@ -740,7 +775,7 @@ func resolveParent(p store.Paths, replyTo, to, from string) *msg.Message {
 	if replyTo == "" {
 		return nil
 	}
-	dirs := []string{p.Archive(), p.Inbox(to), p.Inbox(from), filepath.Join(p.Root, "run", "processing")}
+	dirs := []string{p.Archive(), p.Inbox(to), p.Inbox(from), p.Dormant(to), p.Dormant(from), filepath.Join(p.Root, "run", "processing")}
 	claims := filepath.Join(p.Root, "run", "claims")
 	if entries, err := os.ReadDir(claims); err == nil {
 		for _, e := range entries {

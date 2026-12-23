@@ -4,13 +4,15 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/druide67/claude-whisper/internal/peerid"
 	"github.com/druide67/claude-whisper/internal/store"
 )
 
-// Broadcast implements: whisper broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] <message>.
-// Sends to every registered peer except the sender.
+// Broadcast implements: whisper broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] [--until when] [--replace] <message>.
+// Sends to every registered peer except the sender and the retired ones; a
+// dormant peer gets it later, in a digest.
 func Broadcast(args []string) int {
 	var o sendOpts
 	rest, err := parseSendFlags(args, &o)
@@ -18,7 +20,7 @@ func Broadcast(args []string) int {
 		return errf(1, "%v", err)
 	}
 	if len(rest) < 1 {
-		return errf(1, "Usage: whisper broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] <message>")
+		return errf(1, "Usage: whisper broadcast [-t thread] [-f from] [-p normal|urgent] [-s '*'] [--until 3d|2006-01-02] [--replace] <message>")
 	}
 	// -s and -r used to be parsed and then silently dropped: a broadcast sent
 	// with a session target reached every peer WITHOUT the target, and the
@@ -31,6 +33,21 @@ func Broadcast(args []string) int {
 	}
 	if o.replyTo != "" {
 		return errf(1, "Error: broadcast has no parent message (-r %s): a hop chain follows one conversation.\n       Reply with whisper send -r %s <peer> \"…\".", o.replyTo, o.replyTo)
+	}
+	if o.replace && o.thread == "" {
+		return errf(1, "Error: --replace needs -t <thread>: it retires your earlier pending announcements of that thread.")
+	}
+	now := time.Now()
+	expires := ""
+	if o.until != "" {
+		t, err := parseUntil(o.until, now)
+		if err != nil {
+			return errf(1, "Error: %v", err)
+		}
+		expires = t.UTC().Format(time.RFC3339)
+	}
+	if a := strayFlag(rest); a != "" {
+		return errf(1, "Error: %q would be sent as text. Flags go before the message, with a space (--until 3d); quote the message if the word belongs to it.", a)
 	}
 	content := strings.Join(rest, " ")
 	if content == "" {
@@ -52,27 +69,49 @@ func Broadcast(args []string) int {
 	if err != nil {
 		return errf(1, "Error: read peers.json: %v", err)
 	}
-	sent, refused := 0, 0
+	sent, refused, dormant, replaced := 0, 0, 0, 0
 	for _, id := range pf.SortedIDs() {
 		if id == from {
 			continue
 		}
+		var old []string
+		if o.replace {
+			old = supersedable(p, id, from, o.thread) // listed before the new one lands
+		}
 		// A retired peer (its instance will never run again) stays in the
 		// registry for the record but is skipped by broadcasts — otherwise
 		// every broadcast keeps piling unread messages in a dead inbox.
-		if r, ok := pf.Peers[id]["retired"].(bool); ok && r {
+		if isRetired(p, pf, id) {
+			replaced += retireOld(p, id, from, o.thread, old)
 			continue
 		}
 		// broadcast targets are registered by definition, so --force semantics
 		// are irrelevant; reuse the single send path for consistency.
+		_, aside := dormantFor(p, id, pf.Peers[id], now)
 		code := sendMessage(p, id, from, content, sendOpts{
 			thread: o.thread, from: from, priority: o.priority, session: o.session, force: true,
+			broadcast: true, aside: aside, expires: expires,
 		})
 		if code == 0 {
-			sent++
+			if aside {
+				dormant++
+			} else {
+				sent++
+			}
+			replaced += retireOld(p, id, from, o.thread, old)
 		} else {
 			refused++
 		}
+	}
+	if expires != "" {
+		t, _ := time.Parse(time.RFC3339, expires)
+		fmt.Printf("⏳ valid until %s\n", t.Local().Format("2006-01-02 15:04"))
+	}
+	if dormant > 0 {
+		fmt.Printf("💤 %d dormant peer(s): they get a digest at their next prompt.\n", dormant)
+	}
+	if replaced > 0 {
+		fmt.Printf("♻️  %d earlier pending announcement(s) of thread %q withdrawn to the archive.\n", replaced, o.thread)
 	}
 	if refused > 0 {
 		// A refused send (duplicate window, tripped circuit breaker) used to be
@@ -85,4 +124,17 @@ func Broadcast(args []string) int {
 	}
 	fmt.Printf("📡 whisper broadcast → %d peer(s)\n", sent)
 	return 0
+}
+
+// retireOld withdraws a peer's superseded announcements and journals them.
+func retireOld(p store.Paths, to, from, thread string, files []string) int {
+	unread, read := withdraw(p, to, files)
+	if len(unread)+len(read) > 0 {
+		e := map[string]any{"ev": "replace", "peer": to, "from": from, "thread": thread, "replaced": unread}
+		if len(read) > 0 {
+			e["replaced_read"] = read
+		}
+		journal(p, e)
+	}
+	return len(unread)
 }
